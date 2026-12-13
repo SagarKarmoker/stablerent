@@ -70,7 +70,7 @@ export default function Rewards() {
           )}
 
           <section className="card flush" aria-labelledby="pending">
-            <div className="card-head row-between" style={{ paddingBottom: 16 }}>
+            <div className="card-head row-between">
               <h2 id="pending" style={{ margin: 0 }}>Pending by asset</h2>
               <button type="button" className="btn btn-primary" disabled={!isDistributorConfigured || wrongNetwork || pendingTotal === 0n || claiming !== null} onClick={() => claim(null)}>
                 {claiming === 'ALL' ? 'Claiming…' : 'Claim all'}
@@ -104,7 +104,7 @@ export default function Rewards() {
                 })}
               </tbody>
             </table>
-            <p className="hint" style={{ padding: '16px 32px 32px' }}>Pending amounts update as rewards stream to your supplied balance. Emission rates are set per asset on-chain.</p>
+            <p className="hint" style={{ padding: '0 32px 32px' }}>Pending amounts update as rewards stream to your supplied balance. Emission rates are set per asset on-chain.</p>
           </section>
         </>
       )}

@@ -136,7 +136,7 @@ export default function ActionModal({ asset, initialTab, onClose }: Props) {
           <h2 style={{ margin: 0 }}>{asset.symbol} <span className={`badge ${asset.role === 'supply' ? 'badge-supply' : 'badge-borrow'}`}>{asset.role}</span></h2>
           <button type="button" className="btn btn-ghost btn-icon" onClick={onClose} disabled={busy} aria-label="Close">✕</button>
         </div>
-        <p className="hint" style={{ marginTop: 4 }}>{asset.name} · variable rate · Sepolia testnet</p>
+        <p className="hint" style={{ marginTop: 8 }}>{asset.name} · variable rate · Sepolia testnet</p>
 
         <div className="tabs" role="tablist" aria-label="Action">
           {ALL_TABS.filter(applicable).map((t) => (

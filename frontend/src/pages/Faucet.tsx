@@ -41,7 +41,7 @@ export default function Faucet() {
         </ol>
       </section>
 
-      <div className="grid-steps" style={{ marginTop: 16 }}>
+      <div className="grid-steps">
         {FAUCETS.map((f) => (
           <div key={f.label} className="card feature-card">
             <div className="stat-label">{f.asset}</div>

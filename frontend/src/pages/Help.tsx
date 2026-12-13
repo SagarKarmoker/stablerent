@@ -70,7 +70,7 @@ export default function Help() {
           <h2 id="contracts" className="section-title" style={{ marginTop: 0 }}>Contracts</h2>
           <p className="muted">Addresses come from <code>VITE_*</code> env vars at build time. Zero address = not configured for this build.</p>
         </div>
-        <table className="markets">
+        <table className="markets wide">
           <thead><tr><th>Contract / token</th><th>Env var</th><th>Address</th><th>Configured</th></tr></thead>
           <tbody>
             {CONTRACT_ROWS.map((r) => {
@@ -89,7 +89,7 @@ export default function Help() {
             })}
           </tbody>
         </table>
-        <p className="hint" style={{ padding: '16px 32px 32px' }}>Native ETH has no token contract: it is wrapped to WETH inside the pool (<span className="mono">depositETH</span>) and can be unwrapped on withdraw (<span className="mono">withdrawETH</span>).</p>
+        <p className="hint" style={{ padding: '0 32px 32px' }}>Native ETH has no token contract: it is wrapped to WETH inside the pool (<span className="mono">depositETH</span>) and can be unwrapped on withdraw (<span className="mono">withdrawETH</span>).</p>
       </section>
 
       <section className="card" aria-labelledby="disclaimer">

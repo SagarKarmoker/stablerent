@@ -6,19 +6,19 @@ export default function NotConfigured() {
   return (
     <section className="banner-config" role="status" aria-label="Contracts not configured">
       <h2>Contracts not deployed/configured yet</h2>
-      <p className="muted" style={{ marginTop: 0 }}>
+      <p className="muted">
         Deploy to Sepolia/anvil and set the <code>VITE_*</code> addresses in <code>frontend/.env</code> (see{' '}
         <code>.env.example</code>), then restart the dev server / rebuild. The UI stays browsable in the meantime;
         on-chain reads and transactions are disabled.
       </p>
-      <ul style={{ marginBottom: 8 }}>
+      <ul>
         {CONFIG_STATUS.map((c) => (
           <li key={c.envVar}>
-            <code>{c.envVar}</code> — {c.label}: {c.configured ? '✅ configured' : '⬜ not set (zero address)'}
+            <code>{c.envVar}</code> — {c.label}: {c.configured ? <span className="badge badge-supply">Configured</span> : <span className="badge badge-warn">Not set (zero address)</span>}
           </li>
         ))}
       </ul>
-      <p className="hint" style={{ marginBottom: 0 }}>Pool address currently: <span className="mono">{POOL_ADDRESS}</span></p>
+      <p className="hint">Pool address currently: <span className="mono">{POOL_ADDRESS}</span></p>
     </section>
   );
 }

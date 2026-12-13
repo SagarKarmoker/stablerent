@@ -114,7 +114,7 @@ export default function Landing() {
           Supply WBTC/WETH/ETH, borrow USDC/USDT at a variable rate, and earn SRENT for supplying.
           Your keys and funds stay in your wallet — the contracts hold supplied assets.
         </p>
-        <div style={{ display: 'flex', gap: 12, justifyContent: 'center', flexWrap: 'wrap' }}>
+        <div className="btn-group btn-group-center">
           {/* on the lavender gradient: measured filled (white) + secondary (ink) archetypes */}
           <Link to="/app" className="btn btn-filled btn-lg">Launch App</Link>
           <Link to="/faucet" className="btn btn-violet btn-lg">Get test tokens</Link>
@@ -162,7 +162,7 @@ export default function Landing() {
             </tbody>
           </table>
         </div>
-        <p className="hint" style={{ marginTop: 12, textAlign: 'center' }}>
+        <p className="hint" style={{ marginTop: 16, textAlign: 'center' }}>
           Amounts are in each asset&apos;s own units. ETH supplies settle in the WETH market.
         </p>
       </section>
@@ -175,7 +175,7 @@ export default function Landing() {
           {STEPS.map((s) => (
             <div key={s.n} className="card-dark">
               <div className="stat-label">Step {s.n}</div>
-              <h3 style={{ margin: '8px 0 4px' }}>{s.title}</h3>
+              <h3 style={{ margin: '8px 0 8px' }}>{s.title}</h3>
               <p className="muted" style={{ margin: 0 }}>{s.text}</p>
             </div>
           ))}
@@ -207,7 +207,7 @@ export default function Landing() {
               <StatCard label="Wallet balance" value={isConnected ? formatTokenAmount(balances.get('SRENT'), ASSETS.SRENT.decimals) : '—'} sub="already claimed" />
             </div>
             <p className="muted">{isConnected ? 'Pending rewards are read live from RewardDistributor.pendingRewards.' : 'Connect a wallet to see your pending SRENT balance.'}</p>
-            <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+            <div className="btn-group">
               <Link to="/app/rewards" className="btn btn-primary">Claim rewards</Link>
               <Link to="/app" className="btn">Supply &amp; earn</Link>
             </div>
@@ -248,7 +248,7 @@ export default function Landing() {
         <p className="muted" style={{ maxWidth: 560, margin: '0 auto 24px' }}>
           Get test tokens, supply WBTC, WETH or ETH, borrow USDC or USDT, and earn SRENT — free, on testnet.
         </p>
-        <div style={{ display: 'flex', gap: 12, justifyContent: 'center', flexWrap: 'wrap' }}>
+        <div className="btn-group btn-group-center">
           <Link to="/app" className="btn btn-filled btn-lg">Launch App</Link>
           <Link to="/faucet" className="btn btn-on-dark btn-lg">Get test tokens</Link>
         </div>

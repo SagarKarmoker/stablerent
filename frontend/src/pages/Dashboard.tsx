@@ -27,7 +27,7 @@ export default function Dashboard() {
       {!isConnected ? (
         <div className="card empty-state">
           <p>Connect your wallet to see your positions, health factor and rewards.</p>
-          <div style={{ display: 'flex', gap: 12, justifyContent: 'center', flexWrap: 'wrap' }}>
+          <div className="btn-group btn-group-center">
             <ConnectWalletButton />
             <Link to="/app" className="btn btn-ghost">Browse markets</Link>
             <Link to="/faucet" className="btn btn-ghost">Get test tokens</Link>
@@ -36,7 +36,7 @@ export default function Dashboard() {
       ) : (
         <>
           <div className="grid-stats">
-            <div className="card" style={{ marginTop: 0 }}>
+            <div className="card">
               <HealthFactorMeter healthFactorWad={accountData?.healthFactorWad} debtUsdWad={accountData?.debtUsdWad} />
               {isLoading && <p className="hint">updating…</p>}
             </div>

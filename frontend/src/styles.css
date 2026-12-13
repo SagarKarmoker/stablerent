@@ -60,8 +60,8 @@ strong { font-weight: 600; }
 .flush { padding: 0; overflow: hidden; }
 .two-col { display: grid; grid-template-columns: 1fr; gap: 16px; }
 @media (min-width: 900px) { .two-col { grid-template-columns: 1fr 1fr; gap: 24px; align-items: stretch; } }
-.dropdown-card { position: absolute; right: 0; top: calc(100% + 8px); z-index: 60; min-width: 240px; margin-top: 0; padding: 16px; border-radius: 20px; box-shadow: var(--srent-shadow-md); }
-.modal .card { padding: 20px; border-radius: 20px; }
+.dropdown-card { position: absolute; right: 0; top: calc(100% + 8px); z-index: 60; min-width: 240px; margin-top: 0; box-shadow: var(--srent-shadow-md); } /* padding/radius token below (audit2 M7) */
+/* (.modal .card removed — dead rule, no .card exists inside the modal; audit2 M1) */
 .hf-value { font-size: 20px; font-weight: 500; letter-spacing: -0.2px; }
 .hf-band { font-size: 14px; font-weight: 450; }
 .btn-on-dark { background: rgba(255, 255, 255, 0.1); color: #ffffff; padding: 0 24px; }
@@ -344,6 +344,42 @@ dt { color: var(--srent-text); font-size: 16px; font-weight: 600; }
 }
 /* dropdown (H5) tokens */
 .dropdown-card { border-radius: 24px; padding: 20px; }
+/* === Measured audit #2 fixes (2026-12-14) — each rule cites its finding === */
+.two-col > .card + .card { margin-top: 0; } /* #1 SRENT cards aligned */
+.grid-steps + .card { margin-top: 24px; } /* #2 Faucet grid → Notes gap */
+.section-head { margin-bottom: 24px; } /* #4 uniform head→content 24px */
+.header { padding: 16px 24px; } /* #5 header edges = container/footer edges @≥1024 */
+.card-head { padding: 32px 32px 16px; }
+.card-head > *:last-child { margin-bottom: 0; } /* #6 flush head→table = 16px */
+.card .section-title { margin-bottom: 16px; } /* #8 in-card titles 16px */
+.card.flush + .card.flush { margin-top: 48px; } /* #11 Dashboard pair = Markets 48 */
+main > p.muted + .card { margin-top: 24px; } /* #13 intro→first card 24px */
+.btn-sm, .btn-violet { padding: 0 16px; } /* #10 padding after blanket .btn rule */
+.btn-lg { padding: 0 24px; } /* hero btn-violet+btn-lg keeps 24px horizontal padding */
+.feature-card > .stat-label { margin-bottom: 4px; } /* #14 eyebrow gap 4px */
+.card li:last-child { margin-bottom: 0; } /* #16 list-end inset = card padding */
+dl { margin: 16px 0; } /* #17 tokenized dl rhythm */
+.footer nav a { padding: 4px 0; }
+.footer-contract { padding: 4px 0; }
+.footer-blurb { margin: 16px 0; } /* #23 on-scale footer values */
+.notice { padding: 16px; } /* #24 on-scale */
+.hero h1 { margin: 0 0 16px; } /* #21 unified hero title gap */
+.field { margin-bottom: 16px; } /* M4 modal field gap always 16 */
+.field .hint { margin-top: 8px; } /* #12/M2 hint gap under amount row */
+.field > a { margin-top: 8px; display: inline-block; } /* M3 hint→link gap */
+.checkbox-row { gap: 8px; } /* M5 on-scale */
+.stepper li { gap: 8px; }
+.amount-row .btn-sm { padding: 0 16px; } /* M5 MAX on-scale */
+.btn-group { display: flex; gap: 12px; flex-wrap: wrap; }
+.btn-group-center { justify-content: center; } /* #26 one button-group token */
+@media (max-width: 767px) {
+  .card-head { padding-left: 24px; padding-right: 24px; } /* #9 mobile insets 24px */
+  .faq summary, .faq .faq-body { padding-left: 24px; padding-right: 24px; }
+  .card.flush table.markets td, .card.flush table.markets th { padding-left: 24px; padding-right: 24px; }
+  .banner-config { padding: 24px; }
+  .hero { padding: 32px 24px; } /* #22 mobile hero padding token */
+  table.markets td, table.markets.wide td { padding: 8px 12px; } /* #9 on-scale cell padding */
+}
 /* SVG arrow icons — slide on parent-link hover (replaces unicode → / ↗) */
 .arrow-icon { vertical-align: -2px; margin-left: 6px; flex: none; transition: transform .18s ease; }
 .arrow-icon-external { vertical-align: -1px; margin-left: 4px; }
