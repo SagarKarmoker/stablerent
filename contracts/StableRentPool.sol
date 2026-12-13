@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+
+import {Ownable} from "./utils/Ownable.sol";
+import {ReentrancyGuard} from "./utils/ReentrancyGuard.sol";
+import {WadRayMath} from "./libraries/WadRayMath.sol";
+import {SafeTransfer} from "./libraries/SafeTransfer.sol";
+import {IERC20} from "./tokens/IERC20.sol";
+
+interface IOracleAdapter {
+    function getPrice(address asset) external view returns (uint256);
+}
+
+interface IInterestRateModel {
+    function getRates(address asset, uint256 totalDebt, uint256 availableLiquidity)
+        external
+        view
+        returns (uint256 liquidityRatePerSec, uint256 borrowRatePerSec);
+}
+
+interface IDistributor {
+    function settle(address user, address asset) external;
+    function claimFor(address user, address asset) external;
+}
+
+interface IScaledToken {
+    function scaledBalanceOf(address user) external view returns (uint256);
+    function totalScaledSupply() external view returns (uint256);
+    function mintScaled(address user, uint256 scaledAmount) external;
+    function burnScaled(address user, uint256 scaledAmount) external;
+    function transferScaled(address from, address to, uint256 scaledAmount) external;
+}
+
+interface IWETH {
+    function deposit() external payable;
+    function withdraw(uint256 amount) external;
+}
+
+/// @notice StableRentPool core (doc 03 §1-5,8,9). Reserves: WBTC/WETH supply+collateral,
+/// USDC/USDT borrow-only (seeded liquidity). Linear per-second ray indices, kinked rates.
+/// Pause semantics (pinned, D-6): pause blocks supply/borrow; withdraw allowed only for
+/// debt-free users; repay/liquidate/claim are never blocked. Per-reserve freeze blocks
+/// new supply/borrow only.
+contract StableRentPool is Ownable, ReentrancyGuard {
+    using WadRayMath for uint256;
+
+    error AssetNotListed(address asset);
+    error AssetAlreadyListed(address asset);
+    error ZeroAmount();
+    error PausedError();
+    error ReserveFrozenError(address asset);
+    error SupplyDisabled(address asset);
+    error BorrowDisabled(address asset);
+    error SupplyCapExceeded(address asset, uint256 cap, uint256 requestedTotal);
+    error BorrowCapExceeded(address asset, uint256 cap, uint256 requestedTotal);
+    error HealthFactorTooLow(uint256 healthFactor);
+    error HealthFactorHealthy(address borrower, uint256 healthFactor);
+    error InsufficientBorrowPower(uint256 availableBorrowsUSD, uint256 requiredUSD);
+    error InsufficientLiquidity(address asset, uint256 available, uint256 required);
+    error InsufficientBalance(address user, uint256 available, uint256 required);
+    error NoDebt(address user, address asset);
+    error SelfLiquidation();
+    error SameAssetLiquidation();
+    error CloseFactorExceeded(uint256 requested, uint256 maxClose);
+    error ValueMismatch(uint256 sent, uint256 required);
+    error NotWethReserve();
+    error ETHTransferFailed(address to, uint256 amount);
+    error DistributorNotSet();
+
+    uint256 public constant CLOSE_FACTOR_WAD = 0.5e18; // 50%
+    uint256 public constant HF_ONE = 1e18;
+
+    struct RiskParams {
+        uint256 ltv; // wad
+        uint256 liquidationThreshold; // wad
+        uint256 liquidationBonus; // wad (5% = 0.05e18)
+        uint256 supplyCap; // underlying units, 0 = unlimited
+        uint256 borrowCap; // underlying units, 0 = unlimited
+        bool supplyEnabled;
+        bool borrowEnabled;
+    }
+
+    struct Reserve {
+        address underlying;
+        address receiptToken;
+        address debtToken;
+        uint256 ltv;
+        uint256 liquidationThreshold;
+        uint256 liquidationBonus;
+        uint256 supplyCap;
+        uint256 borrowCap;
+        bool supplyEnabled;
+        bool borrowEnabled;
+        bool frozen;
+        bool listed;
+        uint256 liquidityIndex;
+        uint256 variableBorrowIndex;
+        uint256 liquidityRate; // per-second ray (cached)
+        uint256 variableBorrowRate; // per-second ray (cached)
+        uint256 lastUpdateTimestamp;
+    }
+
+    struct ReserveData {
+        address underlying;
+        address receiptToken;
+        address debtToken;
+        uint256 ltv;
+        uint256 liquidationThreshold;
+        uint256 liquidationBonus;
+        uint256 supplyCap;
+        uint256 borrowCap;
+        bool supplyEnabled;
+        bool borrowEnabled;
+        bool frozen;
+        uint256 liquidityIndex;
+        uint256 variableBorrowIndex;
+        uint256 liquidityRate;
+        uint256 variableBorrowRate;
+        uint256 totalSupply;
+        uint256 totalDebt;
+        uint256 availableLiquidity;
+    }
+
+    IOracleAdapter public immutable oracle;
+    IInterestRateModel public immutable interestRateModel;
+    address public distributor;
+    address public weth;
+
+    bool public paused;
+
+    address[] public reserveList;
+    mapping(address => Reserve) private _reserves;
+
+    event Supply(address indexed user, address indexed asset, uint256 amount, address indexed onBehalfOf);
+    event Withdraw(address indexed user, address indexed asset, uint256 amount, address indexed onBehalfOf);
+    event Borrow(address indexed user, address indexed asset, uint256 amount, address indexed onBehalfOf);
+    event Repay(address indexed payer, address indexed user, address indexed asset, uint256 amount);
+    event LiquidationCall(
+        address indexed collateralAsset,
+        address indexed debtAsset,
+        address indexed borrower,
+        uint256 debtCovered,
+        uint256 collateralSeized,
+        address liquidator
+    );
+    event ReserveAdded(address indexed asset, address receiptToken, address debtToken);
+    event ReserveConfigured(
+        address indexed asset,
+        uint256 ltv,
+        uint256 liquidationThreshold,
+        uint256 liquidationBonus,
+        uint256 supplyCap,
+        uint256 borrowCap,
+        bool supplyEnabled,
+        bool borrowEnabled
+    );
+    event Paused();
+    event Unpaused();
+    event ReserveFrozen(address indexed asset, bool frozen);
+    event LiquiditySeeded(address indexed asset, uint256 amount, address indexed from);
+    event WethSet(address indexed weth);
+    event DistributorSet(address indexed distributor);
+
+    constructor(address oracle_, address interestRateModel_, address distributor_, address weth_) {
+        if (oracle_ == address(0) || interestRateModel_ == address(0)) revert ZeroAddress();
+        oracle = IOracleAdapter(oracle_);
+        interestRateModel = IInterestRateModel(interestRateModel_);
+        distributor = distributor_;
+        weth = weth_;
+    }
+
+    // ---------- admin ----------
+
+    function setDistributor(address distributor_) external onlyOwner {
+        if (distributor_ == address(0)) revert ZeroAddress();
+        distributor = distributor_;
+        emit DistributorSet(distributor_);
+    }
+
+    function setWeth(address weth_) external onlyOwner {
+        weth = weth_;
+        emit WethSet(weth_);
+    }
+
+    function addReserve(address asset, address receiptToken_, address debtToken_, RiskParams calldata params)
+        external
+        onlyOwner
+    {
+        if (asset == address(0)) revert ZeroAddress();
+        if (_reserves[asset].listed) revert AssetAlreadyListed(asset);
+        Reserve storage r = _reserves[asset];
+        r.underlying = asset;
+        r.receiptToken = receiptToken_;
+        r.debtToken = debtToken_;
+        _applyParams(r, params);
+        r.listed = true;
+        r.liquidityIndex = WadRayMath.RAY;
+        r.variableBorrowIndex = WadRayMath.RAY;
+        r.lastUpdateTimestamp = block.timestamp;
+        reserveList.push(asset);
+        emit ReserveAdded(asset, receiptToken_, debtToken_);
+        emit ReserveConfigured(
+            asset,
+            params.ltv,
+            params.liquidationThreshold,
+            params.liquidationBonus,
+            params.supplyCap,
+            params.borrowCap,
+            params.supplyEnabled,
+            params.borrowEnabled
+        );
+    }
+
+    function configureReserve(address asset, RiskParams calldata params) external onlyOwner {
+        Reserve storage r = _listed(asset);
+        _applyParams(r, params);
+        emit ReserveConfigured(
+            asset,
+            params.ltv,
+            params.liquidationThreshold,
+            params.liquidationBonus,
+            params.supplyCap,
+            params.borrowCap,
+            params.supplyEnabled,
+            params.borrowEnabled
+        );
+    }
+
+    function _applyParams(Reserve storage r, RiskParams calldata params) internal {
+        r.ltv = params.ltv;
+        r.liquidationThreshold = params.liquidationThreshold;
+        r.liquidationBonus = params.liquidationBonus;
+        r.supplyCap = params.supplyCap;
+        r.borrowCap = params.borrowCap;
+        r.supplyEnabled = params.supplyEnabled;
+        r.borrowEnabled = params.borrowEnabled;
+    }
+
+    function setPaused(bool paused_) external onlyOwner {
+        paused = paused_;
+        if (paused_) emit Paused();
+        else emit Unpaused();
+    }
+
+    function freezeReserve(address asset, bool frozen) external onlyOwner {
+        _listed(asset).frozen = frozen;
+        emit ReserveFrozen(asset, frozen);
+    }
+
+    /// @notice Seed borrow-only liquidity (admin transfers tokens in). Emits LiquiditySeeded.
+    function seedLiquidity(address asset, uint256 amount) external onlyOwner nonReentrant {
+        _listed(asset);
+        if (amount == 0) revert ZeroAmount();
+        _updateReserve(asset);
+        SafeTransfer.safeTransferFrom(asset, msg.sender, address(this), amount);
+        _recomputeRates(asset);
+        emit LiquiditySeeded(asset, amount, msg.sender);
+    }
+
+    // ---------- views ----------
+
+    function reserveCount() external view returns (uint256) {
+        return reserveList.length;
+    }
+
+    function isListed(address asset) external view returns (bool) {
+        return _reserves[asset].listed;
+    }
+
+    function getReceiptToken(address asset) external view returns (address) {
+        return _reserves[asset].receiptToken;
+    }
+
+    function getDebtToken(address asset) external view returns (address) {
+        return _reserves[asset].debtToken;
+    }
+
+    function _listed(address asset) internal view returns (Reserve storage) {
+        Reserve storage r = _reserves[asset];
+        if (!r.listed) revert AssetNotListed(asset);
+        return r;
+    }
+
+    function getLiquidityIndex(address asset) public view returns (uint256) {
+        Reserve storage r = _reserves[asset];
+        if (!r.listed) return WadRayMath.RAY;
+        uint256 dt = block.timestamp - r.lastUpdateTimestamp;
+        return WadRayMath.linearIndex(r.liquidityIndex, r.liquidityRate, dt);
+    }
+
+    function getVariableBorrowIndex(address asset) public view returns (uint256) {
+        Reserve storage r = _reserves[asset];
+        if (!r.listed) return WadRayMath.RAY;
+        uint256 dt = block.timestamp - r.lastUpdateTimestamp;
+        return WadRayMath.linearIndex(r.variableBorrowIndex, r.variableBorrowRate, dt);
+    }
+
+    function getReserveData(address asset) external view returns (ReserveData memory) {
+        Reserve storage r = _listed(asset);
+        return ReserveData({
+            underlying: r.underlying,
+            receiptToken: r.receiptToken,
+            debtToken: r.debtToken,
+            ltv: r.ltv,
+            liquidationThreshold: r.liquidationThreshold,
+            liquidationBonus: r.liquidationBonus,
+            supplyCap: r.supplyCap,
+            borrowCap: r.borrowCap,
+            supplyEnabled: r.supplyEnabled,
+            borrowEnabled: r.borrowEnabled,
+            frozen: r.frozen,
+            liquidityIndex: getLiquidityIndex(asset),
+            variableBorrowIndex: getVariableBorrowIndex(asset),
+            liquidityRate: r.liquidityRate,
+            variableBorrowRate: r.variableBorrowRate,
+            totalSupply: _totalSupply(asset),
+            totalDebt: _totalDebt(asset),
+            availableLiquidity: IERC20(asset).balanceOf(address(this))
+        });
+    }
+
+    function getAccountData(address user)
+        public
+        view
+        returns (uint256 totalCollateralUSD, uint256 totalDebtUSD, uint256 availableBorrowsUSD, uint256 healthFactor)
+    {
+        uint256 borrowPowerUSD;
+        uint256 hfNumeratorUSD;
+        for (uint256 i = 0; i < reserveList.length; i++) {
+            address asset = reserveList[i];
+            Reserve storage r = _reserves[asset];
+            uint256 supplyBal = _supplyBalanceOf(user, asset);
+            if (supplyBal > 0) {
+                uint256 valueUSD = _valueUSD(supplyBal, asset);
+                totalCollateralUSD += valueUSD;
+                borrowPowerUSD += WadRayMath.wadMul(valueUSD, r.ltv);
+                hfNumeratorUSD += WadRayMath.wadMul(valueUSD, r.liquidationThreshold);
+            }
+            uint256 debtBal = _debtBalanceOf(user, asset);
+            if (debtBal > 0) {
+                totalDebtUSD += _valueUSD(debtBal, asset);
+            }
+        }
+        availableBorrowsUSD = borrowPowerUSD > totalDebtUSD ? borrowPowerUSD - totalDebtUSD : 0;
+        healthFactor = totalDebtUSD == 0 ? type(uint256).max : WadRayMath.wadDiv(hfNumeratorUSD, totalDebtUSD);
+    }
+
+    function _valueUSD(uint256 amount, address asset) internal view returns (uint256) {
+        uint256 priceWad = oracle.getPrice(asset);
+        uint8 dec = IERC20(asset).decimals();
+        return (amount * priceWad) / WadRayMath.pow10(dec);
+    }
+
+    function _supplyBalanceOf(address user, address asset) internal view returns (uint256) {
+        address receipt = _reserves[asset].receiptToken;
+        if (receipt == address(0)) return 0;
+        return WadRayMath.rayMul(IScaledToken(receipt).scaledBalanceOf(user), getLiquidityIndex(asset));
+    }
+
+    function _debtBalanceOf(address user, address asset) internal view returns (uint256) {
+        address debtToken = _reserves[asset].debtToken;
+        if (debtToken == address(0)) return 0;
+        return WadRayMath.rayMul(IScaledToken(debtToken).scaledBalanceOf(user), getVariableBorrowIndex(asset));
+    }
+
+    function _totalSupply(address asset) internal view returns (uint256) {
+        address receipt = _reserves[asset].receiptToken;
+        if (receipt == address(0)) return 0;
+        return WadRayMath.rayMul(IScaledToken(receipt).totalScaledSupply(), getLiquidityIndex(asset));
+    }
+
+    function _totalDebt(address asset) internal view returns (uint256) {
+        address debtToken = _reserves[asset].debtToken;
+        if (debtToken == address(0)) return 0;
+        return WadRayMath.rayMul(IScaledToken(debtToken).totalScaledSupply(), getVariableBorrowIndex(asset));
+    }
+
+    function _userHasDebt(address user) internal view returns (bool) {
+        for (uint256 i = 0; i < reserveList.length; i++) {
+            address debtToken = _reserves[reserveList[i]].debtToken;
+            if (debtToken != address(0) && IScaledToken(debtToken).scaledBalanceOf(user) > 0) return true;
+        }
+        return false;
+    }
+
+    // ---------- reserve accrual ----------
+
+    function updateReserve(address asset) external {
+        _updateReserve(asset);
+    }
+
+    function _updateReserve(address asset) internal {
+        Reserve storage r = _listed(asset);
+        uint256 dt = block.timestamp - r.lastUpdateTimestamp;
+        if (dt > 0) {
+            r.liquidityIndex = WadRayMath.linearIndex(r.liquidityIndex, r.liquidityRate, dt);
+            r.variableBorrowIndex = WadRayMath.linearIndex(r.variableBorrowIndex, r.variableBorrowRate, dt);
+            r.lastUpdateTimestamp = block.timestamp;
+        }
+        _recomputeRates(asset);
+    }
+
+    function _recomputeRates(address asset) internal {
+        Reserve storage r = _reserves[asset];
+        uint256 totalDebt = WadRayMath.rayMul(
+            r.debtToken == address(0) ? 0 : IScaledToken(r.debtToken).totalScaledSupply(), r.variableBorrowIndex
+        );
+        uint256 available = IERC20(asset).balanceOf(address(this));
+        (uint256 liquidityRate, uint256 borrowRate) = interestRateModel.getRates(asset, totalDebt, available);
+        r.liquidityRate = liquidityRate;
+        r.variableBorrowRate = borrowRate;
+    }
+
+    function _settleRewards(address user, address asset) internal {
+        if (distributor != address(0)) {
+            IDistributor(distributor).settle(user, asset);
+        }
+    }
+
+    // ---------- supply ----------
+
+    function supply(address asset, uint256 amount, address onBehalfOf) external nonReentrant {
+        Reserve storage r = _listed(asset);
+        if (amount == 0) revert ZeroAmount();
+        if (onBehalfOf == address(0)) revert ZeroAddress();
+        if (paused) revert PausedError();
+        if (r.frozen) revert ReserveFrozenError(asset);
+        if (!r.supplyEnabled) revert SupplyDisabled(asset);
+        _updateReserve(asset);
+        if (r.supplyCap != 0) {
+            uint256 totalAfter = _totalSupply(asset) + amount;
+            if (totalAfter > r.supplyCap) revert SupplyCapExceeded(asset, r.supplyCap, totalAfter);
+        }
+        _settleRewards(onBehalfOf, asset);
+        uint256 scaled = WadRayMath.rayDiv(amount, r.liquidityIndex);
+        IScaledToken(r.receiptToken).mintScaled(onBehalfOf, scaled);
+        SafeTransfer.safeTransferFrom(asset, msg.sender, address(this), amount);
+        _recomputeRates(asset);
+        emit Supply(msg.sender, asset, amount, onBehalfOf);
+    }
+
+    function depositETH(uint256 amount, address onBehalfOf) external payable nonReentrant {
+        if (amount == 0) revert ZeroAmount();
+        if (msg.value != amount) revert ValueMismatch(msg.value, amount);
+        if (onBehalfOf == address(0)) revert ZeroAddress();
+        if (weth == address(0)) revert NotWethReserve();
+        Reserve storage r = _reserves[weth];
+        if (!r.listed) revert NotWethReserve();
+        if (paused) revert PausedError();
+        if (r.frozen) revert ReserveFrozenError(weth);
+        if (!r.supplyEnabled) revert SupplyDisabled(weth);
+        _updateReserve(weth);
+        if (r.supplyCap != 0) {
+            uint256 totalAfter = _totalSupply(weth) + amount;
+            if (totalAfter > r.supplyCap) revert SupplyCapExceeded(weth, r.supplyCap, totalAfter);
+        }
+        _settleRewards(onBehalfOf, weth);
+        uint256 scaled = WadRayMath.rayDiv(amount, r.liquidityIndex);
+        IScaledToken(r.receiptToken).mintScaled(onBehalfOf, scaled);
+        IWETH(weth).deposit{value: amount}();
+        _recomputeRates(weth);
+        emit Supply(msg.sender, weth, amount, onBehalfOf);
+    }
+
+    // ---------- borrow / repay ----------
+
+    function borrow(address asset, uint256 amount, address onBehalfOf) external nonReentrant {
+        Reserve storage r = _listed(asset);
+        if (amount == 0) revert ZeroAmount();
+        if (onBehalfOf == address(0)) revert ZeroAddress();
+        if (paused) revert PausedError();
+        if (r.frozen) revert ReserveFrozenError(asset);
+        if (!r.borrowEnabled) revert BorrowDisabled(asset);
+        _updateReserve(asset);
+        uint256 available = IERC20(asset).balanceOf(address(this));
+        if (amount > available) revert InsufficientLiquidity(asset, available, amount);
+        if (r.borrowCap != 0) {
+            uint256 totalAfter = _totalDebt(asset) + amount;
+            if (totalAfter > r.borrowCap) revert BorrowCapExceeded(asset, r.borrowCap, totalAfter);
+        }
+        (,, uint256 availableBorrowsUSD,) = getAccountData(onBehalfOf);
+        uint256 requiredUSD = _valueUSD(amount, asset);
+        if (requiredUSD > availableBorrowsUSD) {
+            revert InsufficientBorrowPower(availableBorrowsUSD, requiredUSD);
+        }
+        uint256 scaled = WadRayMath.rayDiv(amount, r.variableBorrowIndex);
+        IScaledToken(r.debtToken).mintScaled(onBehalfOf, scaled);
+        SafeTransfer.safeTransfer(asset, onBehalfOf, amount);
+        (,,, uint256 hf) = getAccountData(onBehalfOf);
+        if (hf < HF_ONE) revert HealthFactorTooLow(hf);
+        _recomputeRates(asset);
+        emit Borrow(msg.sender, asset, amount, onBehalfOf);
+    }
+
+    function repay(address asset, uint256 amount, address onBehalfOf) external nonReentrant returns (uint256 paid) {
+        Reserve storage r = _listed(asset);
+        if (amount == 0) revert ZeroAmount();
+        if (onBehalfOf == address(0)) revert ZeroAddress();
+        _updateReserve(asset);
+        uint256 scaledDebt = IScaledToken(r.debtToken).scaledBalanceOf(onBehalfOf);
+        if (scaledDebt == 0) revert NoDebt(onBehalfOf, asset);
+        uint256 debtBal = WadRayMath.rayMul(scaledDebt, r.variableBorrowIndex);
+        paid = amount == type(uint256).max ? debtBal : (amount < debtBal ? amount : debtBal);
+        if (paid == 0) revert ZeroAmount();
+        uint256 burnScaled = paid == debtBal ? scaledDebt : WadRayMath.rayDiv(paid, r.variableBorrowIndex);
+        if (burnScaled == 0) burnScaled = 1;
+        if (burnScaled > scaledDebt) burnScaled = scaledDebt;
+        IScaledToken(r.debtToken).burnScaled(onBehalfOf, burnScaled);
+        SafeTransfer.safeTransferFrom(asset, msg.sender, address(this), paid);
+        _recomputeRates(asset);
+        emit Repay(msg.sender, onBehalfOf, asset, paid);
+    }
+
+    // ---------- withdraw ----------
+
+    function withdraw(address asset, uint256 amount, address onBehalfOf) external nonReentrant returns (uint256 sent) {
+        _listed(asset);
+        if (amount == 0) revert ZeroAmount();
+        if (onBehalfOf == address(0)) revert ZeroAddress();
+        if (paused && _userHasDebt(onBehalfOf)) revert PausedError();
+        sent = _withdraw(asset, amount, onBehalfOf);
+        SafeTransfer.safeTransfer(asset, onBehalfOf, sent);
+        emit Withdraw(msg.sender, asset, sent, onBehalfOf);
+    }
+
+    function withdrawETH(uint256 amount, address onBehalfOf) external nonReentrant returns (uint256 sent) {
+        if (amount == 0) revert ZeroAmount();
+        if (onBehalfOf == address(0)) revert ZeroAddress();
+        if (weth == address(0)) revert NotWethReserve();
+        if (!_reserves[weth].listed) revert NotWethReserve();
+        if (paused && _userHasDebt(onBehalfOf)) revert PausedError();
+        sent = _withdraw(weth, amount, onBehalfOf);
+        IWETH(weth).withdraw(sent);
+        (bool ok,) = onBehalfOf.call{value: sent}("");
+        if (!ok) revert ETHTransferFailed(onBehalfOf, sent);
+        emit Withdraw(msg.sender, weth, sent, onBehalfOf);
+    }
+
+    function _withdraw(address asset, uint256 amount, address onBehalfOf) internal returns (uint256 sent) {
+        Reserve storage r = _reserves[asset];
+        _updateReserve(asset);
+        _settleRewards(onBehalfOf, asset);
+        uint256 scaledBal = IScaledToken(r.receiptToken).scaledBalanceOf(onBehalfOf);
+        if (scaledBal == 0) revert InsufficientBalance(onBehalfOf, 0, amount);
+        uint256 balance = WadRayMath.rayMul(scaledBal, r.liquidityIndex);
+        uint256 burnScaled;
+        if (amount == type(uint256).max) {
+            burnScaled = scaledBal;
+            sent = balance;
+        } else {
+            if (amount > balance) revert InsufficientBalance(onBehalfOf, balance, amount);
+            sent = amount;
+            burnScaled = WadRayMath.rayDiv(amount, r.liquidityIndex);
+            if (burnScaled == 0) burnScaled = 1;
+            if (burnScaled > scaledBal) burnScaled = scaledBal;
+        }
+        IScaledToken(r.receiptToken).burnScaled(onBehalfOf, burnScaled);
+        if (_userHasDebt(onBehalfOf)) {
+            (,,, uint256 hf) = getAccountData(onBehalfOf);
+            if (hf < HF_ONE) revert HealthFactorTooLow(hf);
+        }
+        _recomputeRates(asset);
+    }
+
+    // ---------- liquidation ----------
+
+    function liquidateCall(address collateralAsset, address debtAsset, uint256 debtToCover, address borrower)
+        external
+        nonReentrant
+    {
+        if (collateralAsset == debtAsset) revert SameAssetLiquidation();
+        Reserve storage collR = _listed(collateralAsset);
+        Reserve storage debtR = _listed(debtAsset);
+        if (borrower == address(0)) revert ZeroAddress();
+        if (borrower == msg.sender) revert SelfLiquidation();
+
+        _updateReserve(collateralAsset);
+        if (collateralAsset != debtAsset) _updateReserve(debtAsset);
+
+        (, uint256 debtUSD,, uint256 hf) = getAccountData(borrower);
+        if (debtUSD == 0) revert NoDebt(borrower, debtAsset);
+        if (hf >= HF_ONE) revert HealthFactorHealthy(borrower, hf);
+
+        uint256 scaledDebt = IScaledToken(debtR.debtToken).scaledBalanceOf(borrower);
+        uint256 debtBal = WadRayMath.rayMul(scaledDebt, debtR.variableBorrowIndex);
+        uint256 maxClose = (debtBal * CLOSE_FACTOR_WAD) / WadRayMath.WAD;
+        uint256 debtCovered = debtToCover == type(uint256).max ? maxClose : debtToCover;
+        if (debtCovered == 0) revert ZeroAmount();
+        if (debtCovered > maxClose) revert CloseFactorExceeded(debtCovered, maxClose);
+
+        uint256 priceDebt = oracle.getPrice(debtAsset);
+        uint256 priceColl = oracle.getPrice(collateralAsset);
+        uint8 decDebt = IERC20(debtAsset).decimals();
+        uint8 decColl = IERC20(collateralAsset).decimals();
+
+        uint256 debtValueUSD = (debtCovered * priceDebt) / WadRayMath.pow10(decDebt);
+        uint256 seizedWithBonusUSD = WadRayMath.wadMul(debtValueUSD, WadRayMath.WAD + collR.liquidationBonus);
+        uint256 seized = (seizedWithBonusUSD * WadRayMath.pow10(decColl)) / priceColl;
+
+        uint256 scaledColl = IScaledToken(collR.receiptToken).scaledBalanceOf(borrower);
+        uint256 collBal = WadRayMath.rayMul(scaledColl, collR.liquidityIndex);
+        if (seized > collBal) {
+            seized = collBal;
+            uint256 collValueUSD = (seized * priceColl) / WadRayMath.pow10(decColl);
+            uint256 coveredUSD = (collValueUSD * WadRayMath.WAD) / (WadRayMath.WAD + collR.liquidationBonus);
+            debtCovered = (coveredUSD * WadRayMath.pow10(decDebt)) / priceDebt;
+            if (debtCovered > maxClose) debtCovered = maxClose;
+        }
+        if (seized == 0 || debtCovered == 0) revert ZeroAmount();
+
+        _settleRewards(borrower, collateralAsset);
+        _settleRewards(msg.sender, collateralAsset);
+
+        uint256 burnCollScaled = seized == collBal ? scaledColl : WadRayMath.rayDiv(seized, collR.liquidityIndex);
+        if (burnCollScaled == 0) burnCollScaled = 1;
+        if (burnCollScaled > scaledColl) {
+            burnCollScaled = scaledColl;
+            seized = WadRayMath.rayMul(burnCollScaled, collR.liquidityIndex);
+        }
+        uint256 burnDebtScaled =
+            debtCovered == debtBal ? scaledDebt : WadRayMath.rayDiv(debtCovered, debtR.variableBorrowIndex);
+        if (burnDebtScaled == 0) burnDebtScaled = 1;
+        if (burnDebtScaled > scaledDebt) burnDebtScaled = scaledDebt;
+
+        IScaledToken(debtR.debtToken).burnScaled(borrower, burnDebtScaled);
+        IScaledToken(collR.receiptToken).transferScaled(borrower, msg.sender, burnCollScaled);
+        SafeTransfer.safeTransferFrom(debtAsset, msg.sender, address(this), debtCovered);
+
+        _recomputeRates(collateralAsset);
+        _recomputeRates(debtAsset);
+        emit LiquidationCall(collateralAsset, debtAsset, borrower, debtCovered, seized, msg.sender);
+    }
+
+    // ---------- rewards ----------
+
+    function claimRewards(address asset) external {
+        if (distributor == address(0)) revert DistributorNotSet();
+        IDistributor(distributor).claimFor(msg.sender, asset);
+    }
+
+    receive() external payable {
+        // ETH only enters via depositETH/withdrawETH plumbing; direct sends are ignored.
+    }
+}
