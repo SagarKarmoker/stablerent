@@ -56,7 +56,7 @@
 
 | Layer | Choice |
 |---|---|
-| Smart contracts | Solidity 0.8.26, Foundry (`forge` / `cast` / `anvil`), OpenZeppelin Contracts v5.4 (ERC20, Ownable, Pausable, ReentrancyGuard, SafeERC20, Math) |
+| Smart contracts | Solidity 0.8.26, Foundry (`forge` / `cast` / `anvil`), OpenZeppelin Contracts v5.7.0 (latest) (ERC20, Ownable, Pausable, ReentrancyGuard, SafeERC20, Math) |
 | Frontend | React + TypeScript + Vite, wagmi + viem, TanStack Query, React Router, plain CSS design tokens |
 | Network | Ethereum **Sepolia (11155111)**; local anvil (31337) for development |
 | Prices | Chainlink Sepolia aggregators (mock feeds on anvil) |
