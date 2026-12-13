@@ -5,6 +5,8 @@ import {StableRentTestBase} from "./StableRentTestBase.sol";
 import {StableRentPool} from "../contracts/StableRentPool.sol";
 import {INoReturnERC20} from "../contracts/mocks/MockNoReturnERC20.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {InterestRateModel} from "../contracts/InterestRateModel.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 contract StableRentPoolTest is StableRentTestBase {
     // ---------- supply ----------
@@ -471,6 +473,67 @@ contract StableRentPoolTest is StableRentTestBase {
         uint256 sent = pool.withdraw(address(weth), type(uint256).max, alice);
         vm.stopPrank();
         assertEq(sent, amount);
+    }
+
+    // ---------- security-audit regression tests (2026-12-14) ----------
+
+    function test_borrowOnBehalfOfOtherReverts() public {
+        _supplyWETH(alice, 10 ether);
+        vm.prank(bob); // bob cannot force debt onto alice (audit H-1/H-1 consent)
+        vm.expectRevert(abi.encodeWithSelector(StableRentPool.OnBehalfOfMismatch.selector, bob, alice));
+        pool.borrow(address(usdc), 1_000e6, alice);
+    }
+
+    function test_withdrawOnBehalfOfOtherReverts() public {
+        _supplyWETH(alice, 10 ether);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(StableRentPool.OnBehalfOfMismatch.selector, bob, alice));
+        pool.withdraw(address(weth), 1 ether, alice);
+    }
+
+    function test_configureReserveInvalidLtvReverts() public {
+        StableRentPool.RiskParams memory bad = StableRentPool.RiskParams({
+            ltv: 0.9e18,
+            liquidationThreshold: 0.8e18,
+            liquidationBonus: 0.05e18,
+            supplyCap: 0,
+            borrowCap: 0,
+            supplyEnabled: true,
+            borrowEnabled: false
+        });
+        vm.expectRevert(StableRentPool.InvalidRiskParams.selector);
+        pool.configureReserve(address(weth), bad);
+    }
+
+    function test_irmReserveFactorAboveRayReverts() public {
+        vm.expectRevert(InterestRateModel.InvalidParams.selector);
+        irm.setParams(address(usdc), 0.02e27, 0.08e27, 1e27, 0.9e27, 1.1e27);
+    }
+
+    function test_scaledTokenApproveReverts() public {
+        IERC20 receipt = _receipt(address(weth)); // resolve first: helper makes an external call
+        vm.prank(alice);
+        vm.expectRevert();
+        receipt.approve(address(pool), 1 ether);
+    }
+
+    function test_skimSurplusRecoversDonationButNotClaims() public {
+        _supplyWETH(alice, 10 ether);
+        // Donation straight to the pool (not via supply) is surplus, not a claim.
+        vm.deal(address(this), 3 ether);
+        weth.deposit{value: 3 ether}();
+        weth.transfer(address(pool), 3 ether);
+        uint256 before = weth.balanceOf(address(this));
+        pool.skimSurplus(address(weth), address(this));
+        assertEq(weth.balanceOf(address(this)), before + 3 ether);
+        // Alice's claim is untouched.
+        assertEq(_receipt(address(weth)).balanceOf(alice), 10 ether);
+    }
+
+    function test_rescueEthRecoversStrandedEth() public {
+        vm.deal(address(pool), 2 ether); // forced/stranded ETH (deal bypasses receive)
+        pool.rescueETH(alice); // EOA recipient (test contract has no receive)
+        assertEq(alice.balance, 2 ether);
     }
 
     function testFuzz_borrowRepayRestoresZeroDebt(uint256 borrowAmt) public {

@@ -71,6 +71,7 @@ abstract contract ScaledTokenBase is ERC20, Ownable {
     }
 
     function mintScaled(address user, uint256 scaledAmount) external onlyPool {
+        if (user == address(0)) revert InvalidRecipient();
         scaledBalanceOf[user] += scaledAmount;
         totalScaledSupply += scaledAmount;
         emit Transfer(address(0), user, WadRayMath.rayMul(scaledAmount, _index()));
@@ -85,6 +86,7 @@ abstract contract ScaledTokenBase is ERC20, Ownable {
     }
 
     function transferScaled(address from, address to, uint256 scaledAmount) external onlyPool {
+        if (to == address(0)) revert InvalidRecipient();
         uint256 bal = scaledBalanceOf[from];
         if (bal < scaledAmount) revert InsufficientScaledBalance(from, bal, scaledAmount);
         scaledBalanceOf[from] = bal - scaledAmount;
@@ -96,5 +98,15 @@ abstract contract ScaledTokenBase is ERC20, Ownable {
     /// and maintain the scaled ledger + Transfer events themselves; see contract notice).
     function _update(address, address, uint256) internal pure override {
         revert LedgerTransferDisabled();
+    }
+
+    /// @notice Approvals are meaningless for non-transferable scaled tokens — fail loudly instead
+    /// of returning a spendable-looking allowance (audit C-08).
+    function approve(address, uint256) public pure override returns (bool) {
+        revert LedgerTransferDisabled();
+    }
+
+    function allowance(address, address) public pure override returns (uint256) {
+        return 0;
     }
 }

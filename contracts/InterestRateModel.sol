@@ -7,6 +7,7 @@ import {WadRayMath} from "./libraries/WadRayMath.sol";
 /// @notice Kinked utilisation interest model, per asset (doc 03 §2). All rates ray APR.
 contract InterestRateModel is Ownable {
     error ZeroAddress();
+    error InvalidParams();
 
     constructor() Ownable(msg.sender) {}
     using WadRayMath for uint256;
@@ -22,6 +23,7 @@ contract InterestRateModel is Ownable {
     uint256 public constant MAX_BORROW_APR = 10 * WadRayMath.RAY; // 1000% sanity cap
 
     mapping(address => Params) public params;
+    mapping(address => bool) public paramsConfigured;
 
     event RateParamsSet(
         address indexed asset,
@@ -41,8 +43,17 @@ contract InterestRateModel is Ownable {
         uint256 reserveFactor
     ) external onlyOwner {
         if (asset == address(0)) revert ZeroAddress();
+        // Bounds (audit M-1/M-3): reserveFactor > RAY underflows supply-rate math and bricks the pool;
+        // rates above the APR cap would overflow the curve additions before capping.
+        if (reserveFactor > WadRayMath.RAY || optimalUtilisation > WadRayMath.RAY) revert InvalidParams();
+        if (baseRate > MAX_BORROW_APR || slope1 > MAX_BORROW_APR || slope2 > MAX_BORROW_APR) revert InvalidParams();
         params[asset] = Params(baseRate, slope1, slope2, optimalUtilisation, reserveFactor);
+        paramsConfigured[asset] = true;
         emit RateParamsSet(asset, baseRate, slope1, slope2, optimalUtilisation, reserveFactor);
+    }
+
+    function isConfigured(address asset) external view returns (bool) {
+        return paramsConfigured[asset];
     }
 
     /// @notice Utilisation U = totalDebt / (availableLiquidity + totalDebt) [ray].

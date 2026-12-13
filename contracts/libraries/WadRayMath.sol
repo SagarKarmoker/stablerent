@@ -28,6 +28,10 @@ library WadRayMath {
     }
 
     /// @notice Linear per-second index accrual: index * (RAY + ratePerSec * dt) / RAY.
+    /// Accepted Aave-style property (audit M-1): materialising the index more frequently
+    /// compounds within intervals (cross term r^2*dt1*dt2). Projection and materialisation
+    /// use this same formula, so views always match a poke right now; the drift vs a single
+    /// year-long linear step is bounded by interaction frequency and accepted for testnet.
     function linearIndex(uint256 index, uint256 ratePerSecRay, uint256 dt) internal pure returns (uint256) {
         if (dt == 0 || ratePerSecRay == 0) return index;
         uint256 factor = RAY + Math.mulDiv(ratePerSecRay, dt, 1);

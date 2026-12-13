@@ -32,7 +32,34 @@ Independent audit(s) + public bug bounty · formal invariants review · multisig
 governance · mainnet oracle redundancy (multiple feeds + deviation checks) · emergency module ·
 legal review. Listed so "testnet works" is never mistaken for "production ready".
 
-## 4. Disclaimers (ship in UI + README verbatim in spirit)
+## 4. External audit — 2026-12-14 (three parallel reviewers, all findings triaged)
+
+No unprivileged Criticals found. Fixes applied the same day (69 tests, incl. 9 regression tests):
+
+| Finding | Fix |
+|---|---|
+| Anyone could borrow/withdraw `onBehalfOf` any user (forced debt → liquidation extraction) | `msg.sender == onBehalfOf` enforced on borrow/withdraw/withdrawETH |
+| Sepolia deploy silently fell back to permissionless mock tokens + static prices | Deploy now **requires** real token/feed/`TREASURY_ADDRESS` env on Sepolia; mocks only on anvil (loud `MOCK MODE` log) |
+| Static fallback price never expired; feed could be cleared to activate it | Fallbacks expire after 7 days (`StalePrice`); `setFeed(0)` rejected; bounded values |
+| Config setters unbounded (`reserveFactor > RAY` bricked repay/liquidate; `ltv > threshold`) | Bounds in IRM (`reserveFactor`, `optimalUtilisation`, rates ≤ cap), Pool (`ltv ≤ LT ≤ 1e18`, bonus ≤ 20%), Oracle (heartbeat ≤ 7d, default ≠ 0, feed decimals ≤ 18, future `updatedAt`/`roundId 0` rejected) |
+| Reward budget exhaustion permanently locked late claimers | Partial payout (`min(accrued, balance)`), residual stays claimable |
+| Distributor repointable wiring desynced pool settle | One-time `setPool`/`setRewardToken`; `registerAsset` settles first + verifies receipt `underlying()`; pool `setDistributor` verifies back-reference |
+| Deploy seeding used raw `approve` (silently failed for real USDT) | `SafeERC20.forceApprove` |
+| Surplus/donations + stranded ETH locked forever; no skim | `skimSurplus` (surplus above net claims only — user claims unreachable), `rescueETH`; `receive()` restricted to WETH callbacks |
+| Scaled tokens: `approve` succeeded but unusable; dust mints credited 0 | `approve` reverts, `allowance()` returns 0; `DustAmount` reverts on supply/borrow/depositETH |
+| Borrow/withdraw recomputed rates before tokens moved | Rates recomputed after outer transfer |
+| Liquidation capped-path could mismatch seized vs paid | `seized` recomputed from final clamped `debtCovered` |
+| HF ∞ for dust debt flooring to $0 | HF infinite only when scaled debt is truly zero; debt USD rounds up |
+| Missing `nonReentrant` on `claimRewards`/`settle`; `setWeth(0)`; unbounded reserve list | Guards added; zero checks; 20-reserve cap; IRM-configured required for borrowable listings |
+
+**Accepted residuals (documented, testnet-appropriate):** single-EOA ownership
+(use `OWNER_ADDRESS` in Deploy to hand ownership to a multisig before any
+value-bearing use — still single-step `Ownable`); Aave-style linear-index
+materialisation compounding (bounded by interaction frequency, spec updated);
+standard-token assumption (no fee-on-transfer/rebasing listings); `claimAll`
+all-or-nothing across assets (per-asset claim is the workaround).
+
+## 5. Disclaimers (ship in UI + README verbatim in spirit)
 
 - Sepolia testnet only; test tokens have no monetary value and no redemption rights.
 - Borrowing involves liquidation risk: collateral can be seized if health factor < 1.

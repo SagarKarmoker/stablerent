@@ -5,11 +5,13 @@ import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {WadRayMath} from "./libraries/WadRayMath.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 interface IReceiptTokenView {
     function scaledBalanceOf(address user) external view returns (uint256);
     function totalScaledSupply() external view returns (uint256);
+    function underlying() external view returns (address);
 }
 
 /// @notice Streamed SRENT emissions per supplied asset, indexed by scaled supply balance
@@ -20,6 +22,10 @@ contract RewardDistributor is Ownable, ReentrancyGuard {
     error NothingToClaim(address user, address asset);
     error RewardsExhausted(uint256 required, uint256 available);
     error AssetNotRegistered(address asset);
+    error PoolAlreadySet();
+    error RewardTokenAlreadySet();
+    error ReceiptUnderlyingMismatch(address asset, address receiptToken);
+    error EmissionRateTooLarge(uint256 rate);
 
     address public pool;
     address public rewardToken; // SRENT
@@ -51,12 +57,14 @@ contract RewardDistributor is Ownable, ReentrancyGuard {
     }
 
     function setPool(address pool_) external onlyOwner {
+        if (pool != address(0)) revert PoolAlreadySet(); // one-time wiring (audit M-4/C-06)
         if (pool_ == address(0)) revert ZeroAddress();
         pool = pool_;
         emit PoolSet(pool_);
     }
 
     function setRewardToken(address rewardToken_) external onlyOwner {
+        if (rewardToken != address(0)) revert RewardTokenAlreadySet(); // one-time wiring (audit M-4/C-06)
         if (rewardToken_ == address(0)) revert ZeroAddress();
         rewardToken = rewardToken_;
         emit RewardTokenSet(rewardToken_);
@@ -64,6 +72,10 @@ contract RewardDistributor is Ownable, ReentrancyGuard {
 
     function registerAsset(address asset, address receiptToken_) external onlyOwner {
         if (asset == address(0) || receiptToken_ == address(0)) revert ZeroAddress();
+        if (IReceiptTokenView(receiptToken_).underlying() != asset) {
+            revert ReceiptUnderlyingMismatch(asset, receiptToken_);
+        }
+        if (receiptTokens[asset] != address(0)) _updateIndex(asset); // settle elapsed period on old token first (audit M-4)
         if (receiptTokens[asset] == address(0)) {
             assets.push(asset);
             rewardIndex[asset] = WadRayMath.RAY;
@@ -78,6 +90,7 @@ contract RewardDistributor is Ownable, ReentrancyGuard {
     }
 
     function setEmissionRate(address asset, uint256 rate) external onlyOwner {
+        if (rate > 1_000_000e18) revert EmissionRateTooLarge(rate); // sanity bound vs overflow/budget blowout
         if (receiptTokens[asset] == address(0)) revert AssetNotRegistered(asset);
         _updateIndex(asset); // settle index at old rate first
         emissionRate[asset] = rate;
@@ -130,11 +143,11 @@ contract RewardDistributor is Ownable, ReentrancyGuard {
         if (rate == 0) return;
         uint256 totalScaled = IReceiptTokenView(receipt).totalScaledSupply();
         if (totalScaled == 0) return; // pause: no retroactive credit
-        rewardIndex[asset] += (rate * dt * WadRayMath.RAY) / totalScaled;
+        rewardIndex[asset] += Math.mulDiv(Math.mulDiv(rate, dt, 1), WadRayMath.RAY, totalScaled); // overflow-safe delta (audit L-4)
     }
 
     /// @notice Pool hook: crystallise pending rewards before a scaled-balance change.
-    function settle(address user, address asset) external onlyPool {
+    function settle(address user, address asset) external onlyPool nonReentrant {
         _settle(user, asset);
     }
 
@@ -145,11 +158,13 @@ contract RewardDistributor is Ownable, ReentrancyGuard {
         uint256 userIndex = userRewardIndex[user][asset];
         if (userIndex == 0) userIndex = WadRayMath.RAY;
         uint256 scaled = IReceiptTokenView(receiptTokens[asset]).scaledBalanceOf(user);
+        uint256 delta = 0;
         if (scaled > 0 && index > userIndex) {
-            accruedRewards[user][asset] += WadRayMath.rayMul(scaled, index - userIndex);
+            delta = WadRayMath.rayMul(scaled, index - userIndex);
+            accruedRewards[user][asset] += delta;
         }
         userRewardIndex[user][asset] = index;
-        emit Settled(user, asset, accruedRewards[user][asset]);
+        emit Settled(user, asset, delta); // delta settled this call (not cumulative — indexer-safe)
     }
 
     function claim(address asset) external nonReentrant {
@@ -181,9 +196,12 @@ contract RewardDistributor is Ownable, ReentrancyGuard {
 
     function _pay(address user, address asset, uint256 amount) internal {
         uint256 balance = IERC20(rewardToken).balanceOf(address(this));
-        if (balance < amount) revert RewardsExhausted(amount, balance);
-        accruedRewards[user][asset] = 0;
-        SafeERC20.safeTransfer(IERC20(rewardToken), user, amount);
-        emit RewardClaimed(user, asset, amount);
+        if (balance == 0) revert RewardsExhausted(amount, balance);
+        // Partial payment when the budget is nearly exhausted: pay what is available and keep
+        // the residual accrued (audit M-3) — a late claimer is never permanently locked out.
+        uint256 pay = amount < balance ? amount : balance;
+        accruedRewards[user][asset] -= pay;
+        SafeERC20.safeTransfer(IERC20(rewardToken), user, pay);
+        emit RewardClaimed(user, asset, pay);
     }
 }

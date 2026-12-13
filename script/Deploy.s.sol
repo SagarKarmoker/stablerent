@@ -14,13 +14,16 @@ import {MockWETH} from "../contracts/mocks/MockWETH.sol";
 import {MockPriceFeed} from "../contracts/mocks/MockPriceFeed.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
-/// @notice Deploy StableRent on anvil (31337, mocks) or Sepolia (11155111, env addresses).
-/// Sepolia env (all optional except where noted):
-///   WBTC_ADDRESS, WETH_ADDRESS, USDC_ADDRESS, USDT_ADDRESS - real token addresses;
-///     unset => a MockERC20/MockWETH is deployed instead (testnet MVP).
-///   WBTC_FEED, ETH_FEED, USDC_FEED, USDT_FEED - Chainlink aggregators; unset => fallback price.
-///   TREASURY_ADDRESS (default deployer), SEED_USDC, SEED_USDT (default 1_000_000e6).
+/// @notice Deploy StableRent on anvil (31337, mocks allowed) or Sepolia (11155111).
+/// Sepolia REQUIRES (script reverts otherwise — audit C-01/H-1):
+///   WBTC_ADDRESS, WETH_ADDRESS, USDC_ADDRESS, USDT_ADDRESS - real token addresses (no mocks).
+///   WBTC_FEED, ETH_FEED, USDC_FEED, USDT_FEED - Chainlink aggregators (no static fallbacks).
+///   TREASURY_ADDRESS - SRENT treasury tranche recipient.
+/// Optional: SEED_USDC, SEED_USDT (default 1_000_000e6);
+///   OWNER_ADDRESS - if set, ownership of all contracts transfers there at deploy end
+///   (use a multisig for anything value-bearing; single EOA deployer is testnet-only, audit C-02).
 contract Deploy is Script {
     uint256 internal constant RAY = 1e27;
 
@@ -32,25 +35,46 @@ contract Deploy is Script {
         address treasury = vm.envOr("TREASURY_ADDRESS", msg.sender);
         uint256 seedUsdc = vm.envOr("SEED_USDC", uint256(1_000_000e6));
         uint256 seedUsdt = vm.envOr("SEED_USDT", uint256(1_000_000e6));
+        address ownerAfter = vm.envOr("OWNER_ADDRESS", address(0));
+
+        // --- underlying assets (env read pre-broadcast so misconfiguration fails fast) ---
+        address wbtc = vm.envOr("WBTC_ADDRESS", address(0));
+        address weth = vm.envOr("WETH_ADDRESS", address(0));
+        address usdc = vm.envOr("USDC_ADDRESS", address(0));
+        address usdt = vm.envOr("USDT_ADDRESS", address(0));
+        address wbtcFeed = vm.envOr("WBTC_FEED", address(0));
+        address ethFeed = vm.envOr("ETH_FEED", address(0));
+        address usdcFeed = vm.envOr("USDC_FEED", address(0));
+        address usdtFeed = vm.envOr("USDT_FEED", address(0));
+        if (!isAnvil) {
+            // Sepolia: real tokens + real Chainlink feeds are mandatory — never silent mocks/fallbacks (audit C-01/H-1).
+            require(
+                wbtc != address(0) && weth != address(0) && usdc != address(0) && usdt != address(0),
+                "Deploy: Sepolia requires WBTC_ADDRESS/WETH_ADDRESS/USDC_ADDRESS/USDT_ADDRESS"
+            );
+            require(
+                wbtcFeed != address(0) && ethFeed != address(0) && usdcFeed != address(0) && usdtFeed != address(0),
+                "Deploy: Sepolia requires WBTC_FEED/ETH_FEED/USDC_FEED/USDT_FEED"
+            );
+            require(vm.envExists("TREASURY_ADDRESS"), "Deploy: Sepolia requires TREASURY_ADDRESS");
+        }
 
         vm.startBroadcast();
 
-        // --- underlying assets ---
-        address wbtc = vm.envOr("WBTC_ADDRESS", address(0));
-        if (wbtc == address(0)) wbtc = address(new MockERC20("Mock WBTC", "WBTC", 8));
-        address weth = vm.envOr("WETH_ADDRESS", address(0));
-        if (weth == address(0)) weth = address(new MockWETH());
-        address usdc = vm.envOr("USDC_ADDRESS", address(0));
-        if (usdc == address(0)) usdc = address(new MockERC20("Mock USDC", "USDC", 6));
-        address usdt = vm.envOr("USDT_ADDRESS", address(0));
-        if (usdt == address(0)) usdt = address(new MockERC20("Mock USDT", "USDT", 6));
+        if (isAnvil) {
+            console.log("*** MOCK MODE (anvil): deploying MockERC20/MockWETH + mock feeds ***");
+            if (wbtc == address(0)) wbtc = address(new MockERC20("Mock WBTC", "WBTC", 8));
+            if (weth == address(0)) weth = address(new MockWETH());
+            if (usdc == address(0)) usdc = address(new MockERC20("Mock USDC", "USDC", 6));
+            if (usdt == address(0)) usdt = address(new MockERC20("Mock USDT", "USDT", 6));
+        }
 
         // --- oracle ---
         OracleAdapter oracle = new OracleAdapter();
-        _wireFeed(oracle, wbtc, vm.envOr("WBTC_FEED", address(0)), isAnvil, 8, 65_000e8, 65_000e18, 1 hours);
-        _wireFeed(oracle, weth, vm.envOr("ETH_FEED", address(0)), isAnvil, 8, 3_000e8, 3_000e18, 1 hours);
-        _wireFeed(oracle, usdc, vm.envOr("USDC_FEED", address(0)), isAnvil, 8, 1e8, 1e18, 24 hours);
-        _wireFeed(oracle, usdt, vm.envOr("USDT_FEED", address(0)), isAnvil, 8, 1e8, 1e18, 24 hours);
+        _wireFeed(oracle, wbtc, wbtcFeed, isAnvil, 8, 65_000e8, 65_000e18, 1 hours);
+        _wireFeed(oracle, weth, ethFeed, isAnvil, 8, 3_000e8, 3_000e18, 1 hours);
+        _wireFeed(oracle, usdc, usdcFeed, isAnvil, 8, 1e8, 1e18, 24 hours);
+        _wireFeed(oracle, usdt, usdtFeed, isAnvil, 8, 1e8, 1e18, 24 hours);
 
         // --- interest rate model (doc 03 §5-adjacent defaults) ---
         InterestRateModel irm = new InterestRateModel();
@@ -156,6 +180,14 @@ contract Deploy is Script {
         _seed(pool, usdc, seedUsdc);
         _seed(pool, usdt, seedUsdt);
 
+        if (ownerAfter != address(0)) {
+            oracle.transferOwnership(ownerAfter);
+            irm.transferOwnership(ownerAfter);
+            distributor.transferOwnership(ownerAfter);
+            pool.transferOwnership(ownerAfter);
+            console.log("Ownership transferred to OWNER_ADDRESS", ownerAfter);
+        }
+
         vm.stopBroadcast();
 
         console.log("StableRent deployed on chain", chainId);
@@ -205,19 +237,23 @@ contract Deploy is Script {
         DebtToken debt = new DebtToken(string.concat("Variable Debt ", baseSymbol), debtSymbol, asset, dec);
         receipt.setPool(address(pool));
         debt.setPool(address(pool));
+        address ownerAfter = vm.envOr("OWNER_ADDRESS", address(0));
+        if (ownerAfter != address(0)) {
+            receipt.transferOwnership(ownerAfter);
+            debt.transferOwnership(ownerAfter);
+        }
         pool.addReserve(asset, address(receipt), address(debt), params);
         if (earnRewards) distributor.registerAsset(asset, address(receipt));
     }
 
     function _seed(StableRentPool pool, address asset, uint256 amount) internal {
-        try IERC20(asset).approve(address(pool), amount) {
-            try pool.seedLiquidity(asset, amount) {
-                console.log("Seeded", asset, amount);
-            } catch {
-                console.log("WARNING: seedLiquidity failed for", asset, "- fund deployer and seed manually");
-            }
+        // forceApprove handles USDT-style tokens (no return value, approve-from-nonzero quirk).
+        // A failure here reverts the deploy loudly rather than silently leaving an empty reserve.
+        SafeERC20.forceApprove(IERC20(asset), address(pool), amount);
+        try pool.seedLiquidity(asset, amount) {
+            console.log("Seeded", asset, amount);
         } catch {
-            console.log("WARNING: approve failed for", asset);
+            console.log("WARNING: seedLiquidity failed for", asset, "- fund deployer and seed manually");
         }
     }
 }

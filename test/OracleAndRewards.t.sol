@@ -64,6 +64,21 @@ contract OracleTest is StableRentTestBase {
         assertEq(oracle.getPrice(asset), 42e18);
     }
 
+    function test_fallbackPriceExpires() public {
+        address asset = makeAddr("asset2");
+        oracle.setFallbackPrice(asset, 42e18);
+        vm.warp(block.timestamp + 7 days + 1); // static fallback must never live forever (audit H-1)
+        vm.expectRevert();
+        oracle.getPrice(asset);
+    }
+
+    function test_futureUpdatedAtRevertsStale() public {
+        ethFeed.setUpdatedAt(block.timestamp + 1000); // broken/malicious future timestamp (audit L-1)
+        vm.expectRevert();
+        oracle.getPrice(address(weth));
+        ethFeed.setUpdatedAt(block.timestamp);
+    }
+
     function test_nonAdminSetFeedReverts() public {
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
@@ -148,15 +163,18 @@ contract RewardsTest is StableRentTestBase {
         assertEq(srent.balanceOf(alice), 200e18);
     }
 
-    function test_rewardsExhaustedReverts() public {
+    function test_rewardsExhaustedPaysPartialAndKeepsResidual() public {
         distributor.setEmissionRate(address(weth), 1e21); // huge emission
         _supplyWETH(alice, 10 ether);
         vm.warp(block.timestamp + 100_000); // pending 100M > 80M budget
         ethFeed.setAnswer(3_000e8);
         vm.prank(alice);
-        vm.expectRevert(
-            abi.encodeWithSelector(RewardDistributor.RewardsExhausted.selector, 100_000_000e18, 80_000_000e18)
-        );
+        distributor.claim(address(weth)); // partial: pays the available 80M budget (audit M-3)
+        assertEq(srent.balanceOf(alice), 80_000_000e18);
+        assertEq(distributor.pendingRewards(alice, address(weth)), 20_000_000e18, "residual stays accrued");
+        // With the budget empty, a further claim reverts RewardsExhausted.
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(RewardDistributor.RewardsExhausted.selector, 20_000_000e18, 0));
         distributor.claim(address(weth));
     }
 

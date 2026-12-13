@@ -8,6 +8,7 @@ import {WadRayMath} from "./libraries/WadRayMath.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 interface IOracleAdapter {
     function getPrice(address asset) external view returns (uint256);
@@ -18,11 +19,17 @@ interface IInterestRateModel {
         external
         view
         returns (uint256 liquidityRatePerSec, uint256 borrowRatePerSec);
+    function isConfigured(address asset) external view returns (bool);
 }
 
 interface IDistributor {
     function settle(address user, address asset) external;
     function claimFor(address user, address asset) external;
+    function pool() external view returns (address);
+}
+
+interface IScaledTokenUnderlying {
+    function underlying() external view returns (address);
 }
 
 interface IScaledToken {
@@ -50,6 +57,16 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
     error AssetAlreadyListed(address asset);
     error ZeroAmount();
     error PausedError();
+    error InvalidRiskParams();
+    error OnBehalfOfMismatch(address caller, address onBehalfOf);
+    error DustAmount();
+    error MaxReservesExceeded(uint256 length);
+    error TokenAlreadyUsed(address token);
+    error TokenUnderlyingMismatch(address asset, address token);
+    error IrmNotConfigured(address asset);
+    error DistributorMismatch(address distributor);
+    error DirectEthNotAccepted();
+    error NothingToSkim(address asset, uint256 balance, uint256 needed);
     error ZeroAddress();
     error ReserveFrozenError(address asset);
     error SupplyDisabled(address asset);
@@ -158,6 +175,8 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
     event ReserveFrozen(address indexed asset, bool frozen);
     event LiquiditySeeded(address indexed asset, uint256 amount, address indexed from);
     event WethSet(address indexed weth);
+    event SurplusSkimmed(address indexed asset, address indexed to, uint256 amount);
+    event EthRescued(address indexed to, uint256 amount);
     event DistributorSet(address indexed distributor);
 
     constructor(address oracle_, address interestRateModel_, address distributor_, address weth_) Ownable(msg.sender) {
@@ -172,11 +191,13 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
 
     function setDistributor(address distributor_) external onlyOwner {
         if (distributor_ == address(0)) revert ZeroAddress();
+        if (IDistributor(distributor_).pool() != address(this)) revert DistributorMismatch(distributor_);
         distributor = distributor_;
         emit DistributorSet(distributor_);
     }
 
     function setWeth(address weth_) external onlyOwner {
+        if (weth_ == address(0)) revert ZeroAddress();
         weth = weth_;
         emit WethSet(weth_);
     }
@@ -187,6 +208,24 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
     {
         if (asset == address(0)) revert ZeroAddress();
         if (_reserves[asset].listed) revert AssetAlreadyListed(asset);
+        if (receiptToken_ == address(0) || debtToken_ == address(0)) revert ZeroAddress();
+        if (receiptToken_ == debtToken_ || receiptToken_ == asset || debtToken_ == asset) {
+            revert TokenAlreadyUsed(receiptToken_);
+        }
+        if (IScaledTokenUnderlying(receiptToken_).underlying() != asset) {
+            revert TokenUnderlyingMismatch(asset, receiptToken_);
+        }
+        if (IScaledTokenUnderlying(debtToken_).underlying() != asset) {
+            revert TokenUnderlyingMismatch(asset, debtToken_);
+        }
+        if (reserveList.length >= 20) revert MaxReservesExceeded(reserveList.length);
+        for (uint256 i = 0; i < reserveList.length; i++) {
+            Reserve storage existing = _reserves[reserveList[i]];
+            if (existing.receiptToken == receiptToken_ || existing.debtToken == debtToken_) {
+                revert TokenAlreadyUsed(receiptToken_);
+            }
+        }
+        if (params.borrowEnabled && !interestRateModel.isConfigured(asset)) revert IrmNotConfigured(asset);
         Reserve storage r = _reserves[asset];
         r.underlying = asset;
         r.receiptToken = receiptToken_;
@@ -226,6 +265,11 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
     }
 
     function _applyParams(Reserve storage r, RiskParams calldata params) internal {
+        // Bounds (audit M-3): ltv <= liquidationThreshold <= 100%, bonus <= 20%.
+        if (params.ltv > params.liquidationThreshold || params.liquidationThreshold > WadRayMath.WAD) {
+            revert InvalidRiskParams();
+        }
+        if (params.liquidationBonus > 0.2e18) revert InvalidRiskParams();
         r.ltv = params.ltv;
         r.liquidationThreshold = params.liquidationThreshold;
         r.liquidationBonus = params.liquidationBonus;
@@ -325,6 +369,7 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
     {
         uint256 borrowPowerUSD;
         uint256 hfNumeratorUSD;
+        bool hasScaledDebt;
         for (uint256 i = 0; i < reserveList.length; i++) {
             address asset = reserveList[i];
             Reserve storage r = _reserves[asset];
@@ -337,17 +382,25 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
             }
             uint256 debtBal = _debtBalanceOf(user, asset);
             if (debtBal > 0) {
-                totalDebtUSD += _valueUSD(debtBal, asset);
+                hasScaledDebt = true;
+                totalDebtUSD += _valueUSD(debtBal, asset, true); // debt rounds UP (conservative, audit L-3)
             }
         }
         availableBorrowsUSD = borrowPowerUSD > totalDebtUSD ? borrowPowerUSD - totalDebtUSD : 0;
-        healthFactor = totalDebtUSD == 0 ? type(uint256).max : WadRayMath.wadDiv(hfNumeratorUSD, totalDebtUSD);
+        // HF is infinite only when scaled debt is truly zero — a debt flooring to $0 is not debt-free.
+        healthFactor = !hasScaledDebt
+            ? type(uint256).max
+            : WadRayMath.wadDiv(hfNumeratorUSD, totalDebtUSD == 0 ? 1 : totalDebtUSD);
     }
 
     function _valueUSD(uint256 amount, address asset) internal view returns (uint256) {
+        return _valueUSD(amount, asset, false);
+    }
+
+    function _valueUSD(uint256 amount, address asset, bool roundUp) internal view returns (uint256) {
         uint256 priceWad = oracle.getPrice(asset);
-        uint8 dec = IERC20Metadata(asset).decimals();
-        return (amount * priceWad) / WadRayMath.pow10(dec);
+        uint256 denom = WadRayMath.pow10(IERC20Metadata(asset).decimals());
+        return roundUp ? Math.mulDiv(amount, priceWad, denom, Math.Rounding.Ceil) : Math.mulDiv(amount, priceWad, denom);
     }
 
     function _supplyBalanceOf(address user, address asset) internal view returns (uint256) {
@@ -432,6 +485,7 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
         }
         _settleRewards(onBehalfOf, asset);
         uint256 scaled = WadRayMath.rayDiv(amount, r.liquidityIndex);
+        if (scaled == 0) revert DustAmount();
         IScaledToken(r.receiptToken).mintScaled(onBehalfOf, scaled);
         SafeERC20.safeTransferFrom(IERC20(asset), msg.sender, address(this), amount);
         _recomputeRates(asset);
@@ -455,6 +509,7 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
         }
         _settleRewards(onBehalfOf, weth);
         uint256 scaled = WadRayMath.rayDiv(amount, r.liquidityIndex);
+        if (scaled == 0) revert DustAmount();
         IScaledToken(r.receiptToken).mintScaled(onBehalfOf, scaled);
         IWETH(weth).deposit{value: amount}();
         _recomputeRates(weth);
@@ -467,6 +522,7 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
         Reserve storage r = _listed(asset);
         if (amount == 0) revert ZeroAmount();
         if (onBehalfOf == address(0)) revert ZeroAddress();
+        if (msg.sender != onBehalfOf) revert OnBehalfOfMismatch(msg.sender, onBehalfOf); // consent (audit H-1)
         if (paused()) revert PausedError();
         if (r.frozen) revert ReserveFrozenError(asset);
         if (!r.borrowEnabled) revert BorrowDisabled(asset);
@@ -483,6 +539,7 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
             revert InsufficientBorrowPower(availableBorrowsUSD, requiredUSD);
         }
         uint256 scaled = WadRayMath.rayDiv(amount, r.variableBorrowIndex);
+        if (scaled == 0) revert DustAmount();
         IScaledToken(r.debtToken).mintScaled(onBehalfOf, scaled);
         SafeERC20.safeTransfer(IERC20(asset), onBehalfOf, amount);
         (,,, uint256 hf) = getAccountData(onBehalfOf);
@@ -516,15 +573,18 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
         _listed(asset);
         if (amount == 0) revert ZeroAmount();
         if (onBehalfOf == address(0)) revert ZeroAddress();
+        if (msg.sender != onBehalfOf) revert OnBehalfOfMismatch(msg.sender, onBehalfOf); // consent (audit H-1)
         if (paused() && _userHasDebt(onBehalfOf)) revert PausedError();
         sent = _withdraw(asset, amount, onBehalfOf);
         SafeERC20.safeTransfer(IERC20(asset), onBehalfOf, sent);
+        _recomputeRates(asset); // after tokens leave (audit L-2)
         emit Withdraw(msg.sender, asset, sent, onBehalfOf);
     }
 
     function withdrawETH(uint256 amount, address onBehalfOf) external nonReentrant returns (uint256 sent) {
         if (amount == 0) revert ZeroAmount();
         if (onBehalfOf == address(0)) revert ZeroAddress();
+        if (msg.sender != onBehalfOf) revert OnBehalfOfMismatch(msg.sender, onBehalfOf); // consent (audit H-1)
         if (weth == address(0)) revert NotWethReserve();
         if (!_reserves[weth].listed) revert NotWethReserve();
         if (paused() && _userHasDebt(onBehalfOf)) revert PausedError();
@@ -532,6 +592,7 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
         IWETH(weth).withdraw(sent);
         (bool ok,) = onBehalfOf.call{value: sent}("");
         if (!ok) revert ETHTransferFailed(onBehalfOf, sent);
+        _recomputeRates(weth); // after tokens leave (audit L-2)
         emit Withdraw(msg.sender, weth, sent, onBehalfOf);
     }
 
@@ -558,7 +619,7 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
             (,,, uint256 hf) = getAccountData(onBehalfOf);
             if (hf < HF_ONE) revert HealthFactorTooLow(hf);
         }
-        _recomputeRates(asset);
+        // NOTE: rates are recomputed by withdraw/withdrawETH AFTER the outer token transfer (audit L-2).
     }
 
     // ---------- liquidation ----------
@@ -592,18 +653,21 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
         uint8 decDebt = IERC20Metadata(debtAsset).decimals();
         uint8 decColl = IERC20Metadata(collateralAsset).decimals();
 
-        uint256 debtValueUSD = (debtCovered * priceDebt) / WadRayMath.pow10(decDebt);
-        uint256 seizedWithBonusUSD = WadRayMath.wadMul(debtValueUSD, WadRayMath.WAD + collR.liquidationBonus);
-        uint256 seized = (seizedWithBonusUSD * WadRayMath.pow10(decColl)) / priceColl;
+        uint256 seized = _seizedForDebt(debtCovered, priceDebt, priceColl, decDebt, decColl, collR.liquidationBonus);
 
         uint256 scaledColl = IScaledToken(collR.receiptToken).scaledBalanceOf(borrower);
         uint256 collBal = WadRayMath.rayMul(scaledColl, collR.liquidityIndex);
         if (seized > collBal) {
             seized = collBal;
-            uint256 collValueUSD = (seized * priceColl) / WadRayMath.pow10(decColl);
-            uint256 coveredUSD = (collValueUSD * WadRayMath.WAD) / (WadRayMath.WAD + collR.liquidationBonus);
-            debtCovered = (coveredUSD * WadRayMath.pow10(decDebt)) / priceDebt;
-            if (debtCovered > maxClose) debtCovered = maxClose;
+            uint256 collValueUSD = Math.mulDiv(seized, priceColl, WadRayMath.pow10(decColl));
+            uint256 coveredUSD = Math.mulDiv(collValueUSD, WadRayMath.WAD, WadRayMath.WAD + collR.liquidationBonus);
+            debtCovered = Math.mulDiv(coveredUSD, WadRayMath.pow10(decDebt), priceDebt);
+            if (debtCovered > maxClose) {
+                debtCovered = maxClose;
+                // Recompute seized for the clamped payment so seizure always matches debt paid (audit L-4).
+                seized = _seizedForDebt(debtCovered, priceDebt, priceColl, decDebt, decColl, collR.liquidationBonus);
+                if (seized > collBal) seized = collBal;
+            }
         }
         if (seized == 0 || debtCovered == 0) revert ZeroAmount();
 
@@ -632,12 +696,55 @@ contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
 
     // ---------- rewards ----------
 
-    function claimRewards(address asset) external {
+    function _seizedForDebt(
+        uint256 debtCovered_,
+        uint256 priceDebt_,
+        uint256 priceColl_,
+        uint8 decDebt_,
+        uint8 decColl_,
+        uint256 bonus_
+    ) internal pure returns (uint256) {
+        uint256 debtValueUSD = Math.mulDiv(debtCovered_, priceDebt_, WadRayMath.pow10(decDebt_));
+        uint256 seizedWithBonusUSD = WadRayMath.wadMul(debtValueUSD, WadRayMath.WAD + bonus_);
+        return Math.mulDiv(seizedWithBonusUSD, WadRayMath.pow10(decColl_), priceColl_);
+    }
+
+    /// @notice Sweep surplus cash above net user claims to `to` (owner-only; audit M-2).
+    /// Surplus = pool token balance − max(supplyClaims − debtClaims, 0), so user claims
+    /// can never be skimmed. Recovers donations and the reserve-factor spread.
+    function skimSurplus(address asset, address to) external onlyOwner nonReentrant {
+        _listed(asset);
+        if (to == address(0)) revert ZeroAddress();
+        _updateReserve(asset);
+        uint256 supplyClaim = _totalSupply(asset);
+        uint256 debtClaim = _totalDebt(asset);
+        uint256 needed = supplyClaim > debtClaim ? supplyClaim - debtClaim : 0;
+        uint256 balance = IERC20(asset).balanceOf(address(this));
+        if (balance <= needed) revert NothingToSkim(asset, balance, needed);
+        uint256 surplus = balance - needed;
+        SafeERC20.safeTransfer(IERC20(asset), to, surplus);
+        emit SurplusSkimmed(asset, to, surplus);
+    }
+
+    /// @notice Rescue ETH stranded by direct sends / selfdestruct (owner-only; audit C-10).
+    /// At rest the pool should hold no ETH (withdrawETH unwraps within the same tx).
+    function rescueETH(address to) external onlyOwner nonReentrant {
+        if (to == address(0)) revert ZeroAddress();
+        uint256 amount = address(this).balance;
+        if (amount == 0) revert ZeroAmount();
+        (bool ok,) = to.call{value: amount}("");
+        if (!ok) revert ETHTransferFailed(to, amount);
+        emit EthRescued(to, amount);
+    }
+
+    function claimRewards(address asset) external nonReentrant {
         if (distributor == address(0)) revert DistributorNotSet();
         IDistributor(distributor).claimFor(msg.sender, asset);
     }
 
     receive() external payable {
-        // ETH only enters via depositETH/withdrawETH plumbing; direct sends are ignored.
+        // Only the WETH contract may send ETH here (withdraw callback). Direct sends are
+        // rejected instead of being silently trapped; rescueETH recovers any forced ETH.
+        if (msg.sender != weth) revert DirectEthNotAccepted();
     }
 }
