@@ -9,7 +9,7 @@ import {RewardDistributor} from "../contracts/RewardDistributor.sol";
 import {SrentToken} from "../contracts/tokens/SrentToken.sol";
 import {ReceiptToken} from "../contracts/tokens/ReceiptToken.sol";
 import {DebtToken} from "../contracts/tokens/DebtToken.sol";
-import {IERC20} from "../contracts/tokens/IERC20.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {MockERC20} from "../contracts/tokens/mocks/MockERC20.sol";
 import {MockWETH} from "../contracts/mocks/MockWETH.sol";
 import {MockNoReturnERC20, INoReturnERC20} from "../contracts/mocks/MockNoReturnERC20.sol";

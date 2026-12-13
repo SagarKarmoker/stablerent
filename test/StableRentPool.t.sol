@@ -4,7 +4,7 @@ pragma solidity ^0.8.26;
 import {StableRentTestBase} from "./StableRentTestBase.sol";
 import {StableRentPool} from "../contracts/StableRentPool.sol";
 import {INoReturnERC20} from "../contracts/mocks/MockNoReturnERC20.sol";
-import {Ownable} from "../contracts/utils/Ownable.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 
 contract StableRentPoolTest is StableRentTestBase {
     // ---------- supply ----------
@@ -427,7 +427,7 @@ contract StableRentPoolTest is StableRentTestBase {
 
     function test_nonAdminConfigReverts() public {
         vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.Unauthorized.selector, alice));
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
         // Unauthorized is defined in Ownable; selector lookup via pool ABI may differ, use LowLevel check below fallback
         pool.setPaused(true);
     }

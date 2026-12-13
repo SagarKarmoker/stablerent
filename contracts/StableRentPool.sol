@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {Ownable} from "./utils/Ownable.sol";
-import {ReentrancyGuard} from "./utils/ReentrancyGuard.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {WadRayMath} from "./libraries/WadRayMath.sol";
-import {SafeTransfer} from "./libraries/SafeTransfer.sol";
-import {IERC20} from "./tokens/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 
 interface IOracleAdapter {
     function getPrice(address asset) external view returns (uint256);
@@ -41,13 +43,14 @@ interface IWETH {
 /// Pause semantics (pinned, D-6): pause blocks supply/borrow; withdraw allowed only for
 /// debt-free users; repay/liquidate/claim are never blocked. Per-reserve freeze blocks
 /// new supply/borrow only.
-contract StableRentPool is Ownable, ReentrancyGuard {
+contract StableRentPool is Ownable, ReentrancyGuard, Pausable {
     using WadRayMath for uint256;
 
     error AssetNotListed(address asset);
     error AssetAlreadyListed(address asset);
     error ZeroAmount();
     error PausedError();
+    error ZeroAddress();
     error ReserveFrozenError(address asset);
     error SupplyDisabled(address asset);
     error BorrowDisabled(address asset);
@@ -126,8 +129,6 @@ contract StableRentPool is Ownable, ReentrancyGuard {
     address public distributor;
     address public weth;
 
-    bool public paused;
-
     address[] public reserveList;
     mapping(address => Reserve) private _reserves;
 
@@ -154,14 +155,12 @@ contract StableRentPool is Ownable, ReentrancyGuard {
         bool supplyEnabled,
         bool borrowEnabled
     );
-    event Paused();
-    event Unpaused();
     event ReserveFrozen(address indexed asset, bool frozen);
     event LiquiditySeeded(address indexed asset, uint256 amount, address indexed from);
     event WethSet(address indexed weth);
     event DistributorSet(address indexed distributor);
 
-    constructor(address oracle_, address interestRateModel_, address distributor_, address weth_) {
+    constructor(address oracle_, address interestRateModel_, address distributor_, address weth_) Ownable(msg.sender) {
         if (oracle_ == address(0) || interestRateModel_ == address(0)) revert ZeroAddress();
         oracle = IOracleAdapter(oracle_);
         interestRateModel = IInterestRateModel(interestRateModel_);
@@ -237,9 +236,9 @@ contract StableRentPool is Ownable, ReentrancyGuard {
     }
 
     function setPaused(bool paused_) external onlyOwner {
-        paused = paused_;
-        if (paused_) emit Paused();
-        else emit Unpaused();
+        if (paused_ == paused()) return;
+        if (paused_) _pause();
+        else _unpause();
     }
 
     function freezeReserve(address asset, bool frozen) external onlyOwner {
@@ -252,7 +251,7 @@ contract StableRentPool is Ownable, ReentrancyGuard {
         _listed(asset);
         if (amount == 0) revert ZeroAmount();
         _updateReserve(asset);
-        SafeTransfer.safeTransferFrom(asset, msg.sender, address(this), amount);
+        SafeERC20.safeTransferFrom(IERC20(asset), msg.sender, address(this), amount);
         _recomputeRates(asset);
         emit LiquiditySeeded(asset, amount, msg.sender);
     }
@@ -347,7 +346,7 @@ contract StableRentPool is Ownable, ReentrancyGuard {
 
     function _valueUSD(uint256 amount, address asset) internal view returns (uint256) {
         uint256 priceWad = oracle.getPrice(asset);
-        uint8 dec = IERC20(asset).decimals();
+        uint8 dec = IERC20Metadata(asset).decimals();
         return (amount * priceWad) / WadRayMath.pow10(dec);
     }
 
@@ -423,7 +422,7 @@ contract StableRentPool is Ownable, ReentrancyGuard {
         Reserve storage r = _listed(asset);
         if (amount == 0) revert ZeroAmount();
         if (onBehalfOf == address(0)) revert ZeroAddress();
-        if (paused) revert PausedError();
+        if (paused()) revert PausedError();
         if (r.frozen) revert ReserveFrozenError(asset);
         if (!r.supplyEnabled) revert SupplyDisabled(asset);
         _updateReserve(asset);
@@ -434,7 +433,7 @@ contract StableRentPool is Ownable, ReentrancyGuard {
         _settleRewards(onBehalfOf, asset);
         uint256 scaled = WadRayMath.rayDiv(amount, r.liquidityIndex);
         IScaledToken(r.receiptToken).mintScaled(onBehalfOf, scaled);
-        SafeTransfer.safeTransferFrom(asset, msg.sender, address(this), amount);
+        SafeERC20.safeTransferFrom(IERC20(asset), msg.sender, address(this), amount);
         _recomputeRates(asset);
         emit Supply(msg.sender, asset, amount, onBehalfOf);
     }
@@ -446,7 +445,7 @@ contract StableRentPool is Ownable, ReentrancyGuard {
         if (weth == address(0)) revert NotWethReserve();
         Reserve storage r = _reserves[weth];
         if (!r.listed) revert NotWethReserve();
-        if (paused) revert PausedError();
+        if (paused()) revert PausedError();
         if (r.frozen) revert ReserveFrozenError(weth);
         if (!r.supplyEnabled) revert SupplyDisabled(weth);
         _updateReserve(weth);
@@ -468,7 +467,7 @@ contract StableRentPool is Ownable, ReentrancyGuard {
         Reserve storage r = _listed(asset);
         if (amount == 0) revert ZeroAmount();
         if (onBehalfOf == address(0)) revert ZeroAddress();
-        if (paused) revert PausedError();
+        if (paused()) revert PausedError();
         if (r.frozen) revert ReserveFrozenError(asset);
         if (!r.borrowEnabled) revert BorrowDisabled(asset);
         _updateReserve(asset);
@@ -485,7 +484,7 @@ contract StableRentPool is Ownable, ReentrancyGuard {
         }
         uint256 scaled = WadRayMath.rayDiv(amount, r.variableBorrowIndex);
         IScaledToken(r.debtToken).mintScaled(onBehalfOf, scaled);
-        SafeTransfer.safeTransfer(asset, onBehalfOf, amount);
+        SafeERC20.safeTransfer(IERC20(asset), onBehalfOf, amount);
         (,,, uint256 hf) = getAccountData(onBehalfOf);
         if (hf < HF_ONE) revert HealthFactorTooLow(hf);
         _recomputeRates(asset);
@@ -506,7 +505,7 @@ contract StableRentPool is Ownable, ReentrancyGuard {
         if (burnScaled == 0) burnScaled = 1;
         if (burnScaled > scaledDebt) burnScaled = scaledDebt;
         IScaledToken(r.debtToken).burnScaled(onBehalfOf, burnScaled);
-        SafeTransfer.safeTransferFrom(asset, msg.sender, address(this), paid);
+        SafeERC20.safeTransferFrom(IERC20(asset), msg.sender, address(this), paid);
         _recomputeRates(asset);
         emit Repay(msg.sender, onBehalfOf, asset, paid);
     }
@@ -517,9 +516,9 @@ contract StableRentPool is Ownable, ReentrancyGuard {
         _listed(asset);
         if (amount == 0) revert ZeroAmount();
         if (onBehalfOf == address(0)) revert ZeroAddress();
-        if (paused && _userHasDebt(onBehalfOf)) revert PausedError();
+        if (paused() && _userHasDebt(onBehalfOf)) revert PausedError();
         sent = _withdraw(asset, amount, onBehalfOf);
-        SafeTransfer.safeTransfer(asset, onBehalfOf, sent);
+        SafeERC20.safeTransfer(IERC20(asset), onBehalfOf, sent);
         emit Withdraw(msg.sender, asset, sent, onBehalfOf);
     }
 
@@ -528,7 +527,7 @@ contract StableRentPool is Ownable, ReentrancyGuard {
         if (onBehalfOf == address(0)) revert ZeroAddress();
         if (weth == address(0)) revert NotWethReserve();
         if (!_reserves[weth].listed) revert NotWethReserve();
-        if (paused && _userHasDebt(onBehalfOf)) revert PausedError();
+        if (paused() && _userHasDebt(onBehalfOf)) revert PausedError();
         sent = _withdraw(weth, amount, onBehalfOf);
         IWETH(weth).withdraw(sent);
         (bool ok,) = onBehalfOf.call{value: sent}("");
@@ -590,8 +589,8 @@ contract StableRentPool is Ownable, ReentrancyGuard {
 
         uint256 priceDebt = oracle.getPrice(debtAsset);
         uint256 priceColl = oracle.getPrice(collateralAsset);
-        uint8 decDebt = IERC20(debtAsset).decimals();
-        uint8 decColl = IERC20(collateralAsset).decimals();
+        uint8 decDebt = IERC20Metadata(debtAsset).decimals();
+        uint8 decColl = IERC20Metadata(collateralAsset).decimals();
 
         uint256 debtValueUSD = (debtCovered * priceDebt) / WadRayMath.pow10(decDebt);
         uint256 seizedWithBonusUSD = WadRayMath.wadMul(debtValueUSD, WadRayMath.WAD + collR.liquidationBonus);
@@ -624,7 +623,7 @@ contract StableRentPool is Ownable, ReentrancyGuard {
 
         IScaledToken(debtR.debtToken).burnScaled(borrower, burnDebtScaled);
         IScaledToken(collR.receiptToken).transferScaled(borrower, msg.sender, burnCollScaled);
-        SafeTransfer.safeTransferFrom(debtAsset, msg.sender, address(this), debtCovered);
+        SafeERC20.safeTransferFrom(IERC20(debtAsset), msg.sender, address(this), debtCovered);
 
         _recomputeRates(collateralAsset);
         _recomputeRates(debtAsset);

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {Ownable} from "./utils/Ownable.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {WadRayMath} from "./libraries/WadRayMath.sol";
 
 /// @notice Kinked utilisation interest model, per asset (doc 03 §2). All rates ray APR.
 contract InterestRateModel is Ownable {
+    error ZeroAddress();
+
+    constructor() Ownable(msg.sender) {}
     using WadRayMath for uint256;
 
     struct Params {

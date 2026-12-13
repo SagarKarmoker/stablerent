@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {ERC20} from "./ERC20.sol";
-import {Ownable} from "../utils/Ownable.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {WadRayMath} from "../libraries/WadRayMath.sol";
 
 interface IPoolIndexSource {
@@ -10,19 +10,25 @@ interface IPoolIndexSource {
     function getVariableBorrowIndex(address asset) external view returns (uint256);
 }
 
-/// @notice Shared scaled-balance logic for receipt / debt tokens.
-/// Balances are stored scaled (balance / index); `balanceOf` applies the (projected)
-/// pool index. Mint/burn/transferScaled are gated to the pool.
-/// External ERC-20 transfers are disabled in MVP: moving a position must go through
-/// the pool (documented deviation, keeps reward/HF accounting consistent).
+/// @notice Shared scaled-balance logic for receipt / debt tokens, built on OpenZeppelin ERC20 + Ownable.
+/// Balances are stored scaled (balance / index); `balanceOf` applies the (projected) pool index.
+/// The scaled mapping is authoritative: mint/burn/transferScaled update it and emit standard
+/// Transfer events, while OZ's nominal _balances ledger is deliberately bypassed (_update always
+/// reverts) because nominal balances drift from index-scaled amounts as the index moves —
+/// mirroring them via _mint/_burn would revert on burn after interest accrues. External transfers
+/// are disabled — moving a position must go through the pool-gated scaled ledger (keeps reward/HF
+/// accounting consistent). This is the one place a hand-written ledger remains: OZ ERC20 storage
+/// is nominal, not index-scaled, so it cannot express balanceOf = scaled x index directly.
 abstract contract ScaledTokenBase is ERC20, Ownable {
     error OnlyPool(address caller);
     error PoolAlreadySet();
     error InsufficientScaledBalance(address account, uint256 available, uint256 required);
     error LedgerTransferDisabled();
+    error InvalidRecipient();
 
     address public pool;
     address public immutable underlying;
+    uint8 private immutable _decimalsValue;
 
     mapping(address => uint256) public scaledBalanceOf;
     uint256 public totalScaledSupply;
@@ -30,9 +36,15 @@ abstract contract ScaledTokenBase is ERC20, Ownable {
     event PoolSet(address indexed pool);
 
     constructor(string memory name_, string memory symbol_, address underlying_, uint8 decimals_)
-        ERC20(name_, symbol_, decimals_)
+        ERC20(name_, symbol_)
+        Ownable(msg.sender)
     {
         underlying = underlying_;
+        _decimalsValue = decimals_;
+    }
+
+    function decimals() public view override returns (uint8) {
+        return _decimalsValue;
     }
 
     modifier onlyPool() {
@@ -80,11 +92,9 @@ abstract contract ScaledTokenBase is ERC20, Ownable {
         emit Transfer(from, to, WadRayMath.rayMul(scaledAmount, _index()));
     }
 
-    function transfer(address, uint256) public pure override returns (bool) {
-        revert LedgerTransferDisabled();
-    }
-
-    function transferFrom(address, address, uint256) public pure override returns (bool) {
+    /// @dev All nominal transfers disabled (including mint/burn — scaled ops bypass OZ _mint/_burn
+    /// and maintain the scaled ledger + Transfer events themselves; see contract notice).
+    function _update(address, address, uint256) internal pure override {
         revert LedgerTransferDisabled();
     }
 }

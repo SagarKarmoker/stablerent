@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {ERC20} from "../tokens/ERC20.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 
-/// @notice Minimal WETH9-style mock: deposit() mints, withdraw() burns and sends ETH.
+/// @notice Minimal WETH9-style mock on OpenZeppelin ERC20 (OZ ships no WETH): deposit() mints, withdraw() burns and sends ETH.
 contract MockWETH is ERC20 {
     event Deposit(address indexed dst, uint256 wad);
     event Withdrawal(address indexed src, uint256 wad);
 
-    constructor() ERC20("Wrapped Ether", "WETH", 18) {}
+    constructor() ERC20("Wrapped Ether", "WETH") {}
 
     receive() external payable {
         _mint(msg.sender, msg.value);

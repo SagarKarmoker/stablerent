@@ -12,7 +12,8 @@ import {DebtToken} from "../contracts/tokens/DebtToken.sol";
 import {MockERC20} from "../contracts/tokens/mocks/MockERC20.sol";
 import {MockWETH} from "../contracts/mocks/MockWETH.sol";
 import {MockPriceFeed} from "../contracts/mocks/MockPriceFeed.sol";
-import {IERC20} from "../contracts/tokens/IERC20.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 
 /// @notice Deploy StableRent on anvil (31337, mocks) or Sepolia (11155111, env addresses).
 /// Sepolia env (all optional except where noted):
@@ -199,7 +200,7 @@ contract Deploy is Script {
         StableRentPool.RiskParams memory params,
         bool earnRewards
     ) internal {
-        uint8 dec = IERC20(asset).decimals();
+        uint8 dec = IERC20Metadata(asset).decimals();
         ReceiptToken receipt = new ReceiptToken(string.concat("StableRent ", baseSymbol), receiptSymbol, asset, dec);
         DebtToken debt = new DebtToken(string.concat("Variable Debt ", baseSymbol), debtSymbol, asset, dec);
         receipt.setPool(address(pool));

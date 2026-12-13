@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {Ownable} from "./utils/Ownable.sol";
-import {ReentrancyGuard} from "./utils/ReentrancyGuard.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {WadRayMath} from "./libraries/WadRayMath.sol";
-import {SafeTransfer} from "./libraries/SafeTransfer.sol";
-import {IERC20} from "./tokens/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 interface IReceiptTokenView {
     function scaledBalanceOf(address user) external view returns (uint256);
@@ -15,6 +15,7 @@ interface IReceiptTokenView {
 /// @notice Streamed SRENT emissions per supplied asset, indexed by scaled supply balance
 /// (doc 03 §7). The pool calls `settle` before any scaled-balance change.
 contract RewardDistributor is Ownable, ReentrancyGuard {
+    error ZeroAddress();
     error OnlyPool(address caller);
     error NothingToClaim(address user, address asset);
     error RewardsExhausted(uint256 required, uint256 available);
@@ -39,7 +40,7 @@ contract RewardDistributor is Ownable, ReentrancyGuard {
     event RewardClaimed(address indexed user, address indexed asset, uint256 amount);
     event Settled(address indexed user, address indexed asset, uint256 accrued);
 
-    constructor(address pool_, address rewardToken_) {
+    constructor(address pool_, address rewardToken_) Ownable(msg.sender) {
         pool = pool_;
         rewardToken = rewardToken_;
     }
@@ -182,7 +183,7 @@ contract RewardDistributor is Ownable, ReentrancyGuard {
         uint256 balance = IERC20(rewardToken).balanceOf(address(this));
         if (balance < amount) revert RewardsExhausted(amount, balance);
         accruedRewards[user][asset] = 0;
-        SafeTransfer.safeTransfer(rewardToken, user, amount);
+        SafeERC20.safeTransfer(IERC20(rewardToken), user, amount);
         emit RewardClaimed(user, asset, amount);
     }
 }

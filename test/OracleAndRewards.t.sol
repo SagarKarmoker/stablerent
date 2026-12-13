@@ -5,7 +5,7 @@ import {StableRentTestBase} from "./StableRentTestBase.sol";
 import {OracleAdapter} from "../contracts/OracleAdapter.sol";
 import {RewardDistributor} from "../contracts/RewardDistributor.sol";
 import {MockPriceFeed} from "../contracts/mocks/MockPriceFeed.sol";
-import {Ownable} from "../contracts/utils/Ownable.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 
 contract OracleTest is StableRentTestBase {
     function test_getPriceNormalisesDecimals() public view {
@@ -66,7 +66,7 @@ contract OracleTest is StableRentTestBase {
 
     function test_nonAdminSetFeedReverts() public {
         vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.Unauthorized.selector, alice));
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
         oracle.setFeed(address(weth), address(ethFeed));
     }
 }

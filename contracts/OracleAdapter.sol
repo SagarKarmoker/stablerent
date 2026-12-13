@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {Ownable} from "./utils/Ownable.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {WadRayMath} from "./libraries/WadRayMath.sol";
 
 interface IAggregatorV3 {
@@ -14,6 +14,9 @@ interface IAggregatorV3 {
 
 /// @notice Chainlink adapter: wad USD price, staleness + validity checks (doc 03 §6).
 contract OracleAdapter is Ownable {
+    error ZeroAddress();
+
+    constructor() Ownable(msg.sender) {}
     error FeedNotSet(address asset);
     error InvalidPrice(address asset, int256 answer);
     error IncompleteRound(address asset);
