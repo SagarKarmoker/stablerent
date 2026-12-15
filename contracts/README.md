@@ -47,6 +47,25 @@ contracts/
     └── MockNoReturnERC20.sol # USDT-style token with no boolean return
 ```
 
+### System architecture
+
+```mermaid
+flowchart TB
+    accTitle: StableRent Protocol Architecture
+    accDescr: The pool coordinates user actions, asset custody, oracle pricing, interest rates and reward distribution across per-reserve scaled tokens.
+
+    user["User wallet"] -->|supply, borrow, repay, withdraw, liquidate| pool["StableRentPool"]
+    pool -->|getPrice| oracle["OracleAdapter<br/>Chainlink + expiring fallback"]
+    pool -->|getRates| irm["InterestRateModel<br/>kinked utilisation"]
+    pool -->|settle / claimFor| dist["RewardDistributor"]
+    dist -->|SRENT payouts| srent["SrentToken<br/>fixed supply"]
+    pool -->|mint / burn / transferScaled| rt["ReceiptToken<br/>liquidity index"]
+    pool -->|mint / burn| dt["DebtToken<br/>variable borrow index"]
+    rt -.->|reads index| pool
+    dt -.->|reads index| pool
+    pool -->|holds / transfers| assets["WBTC, WETH, USDC, USDT"]
+```
+
 Unless noted, contracts are `Ownable(msg.sender)`. The deployer (or `OWNER_ADDRESS`)
 is the only privileged address.
 
@@ -75,6 +94,19 @@ When the pool mints a claim for `amount`, it stores `amount * RAY / index`; as
 the index rises, the same scaled balance is worth more underlying. Interest is
 therefore never pushed per-user — only two indices and two per-second rates are
 updated per reserve.
+
+```mermaid
+flowchart LR
+    accTitle: Scaled Balance and Index Model
+    accDescr: User actions store a scaled amount divided by the current index; interest grows the index and the reported balance grows with it, while the scaled ledger stays constant.
+
+    action["User action<br/>supply, borrow, repay, withdraw"] --> scaled["Convert with current index<br/>scaled = amount × RAY / index"]
+    scaled --> ledger[("Scaled ledger<br/>constant between actions")]
+    time["Time passes"] --> index["Pool index grows<br/>linearIndex(index, ratePerSec, dt)"]
+    index --> value["Reported balance<br/>scaledBalanceOf × index / RAY"]
+    ledger --> value
+    value --> redeem["Withdraw / repay / liquidate<br/>convert back with current index"]
+```
 
 `ScaledTokenBase` is the one deliberately hand-written ledger in the repo.
 OpenZeppelin's `ERC20` keeps nominal balances, which cannot represent
@@ -187,6 +219,22 @@ instead of infinite. Debt USD is rounded up; collateral USD is rounded down.
 
 ### 3.3 Lifecycle
 
+```mermaid
+stateDiagram-v2
+    accTitle: User Position Lifecycle
+    accDescr: A user supplies collateral, optionally borrows against it, can add or repay debt, withdraw, and may be partially liquidated when the health factor drops below one.
+
+    [*] --> Supplied: supply / depositETH
+    Supplied --> Supplied: supply more / withdraw (HF >= 1)
+    Supplied --> Indebted: borrow (HF >= 1)
+    Indebted --> Indebted: borrow more / repay partial / withdraw (HF >= 1)
+    Indebted --> Supplied: repay in full
+    Supplied --> [*]: withdraw all
+    Indebted --> PartiallyLiquidated: HF < 1
+    PartiallyLiquidated --> Indebted: debt remains
+    PartiallyLiquidated --> Supplied: debt fully covered
+```
+
 **Supply** (`supply`, `depositETH`)
 
 1. `_listed(asset)`, non-zero amount/recipient, not paused, not frozen, supply enabled.
@@ -207,6 +255,33 @@ Supply is permissionless: `onBehalfOf` may differ from `msg.sender` (gifting a p
 4. Mint `amount / variableBorrowIndex` scaled debt.
 5. Transfer underlying to `onBehalfOf`, then re-check `HF ≥ 1` (defence in depth)
    and recompute rates.
+
+```mermaid
+sequenceDiagram
+    accTitle: Borrow Transaction Sequence
+    accDescr: The pool validates consent and risk limits, accrues the reserve, mints scaled debt, transfers the asset, then rechecks the health factor before caching new rates.
+
+    participant U as User
+    participant P as StableRentPool
+    participant O as OracleAdapter
+    participant D as DebtToken
+    participant T as Underlying token
+
+    U->>P: borrow(asset, amount, onBehalfOf = msg.sender)
+    P->>P: require consent, not paused, not frozen, borrow enabled
+    P->>P: _updateReserve(asset)
+    Note over P: Accrues indices and calls InterestRateModel for rates
+    P->>P: Check available liquidity and borrow cap
+    P->>O: getPrice(asset)
+    O-->>P: priceWadUSD (reverts if stale or invalid)
+    P->>P: getAccountData(onBehalfOf)
+    P->>P: require requiredUSD <= availableBorrowsUSD
+    P->>D: mintScaled(onBehalfOf, amount / variableBorrowIndex)
+    P->>T: safeTransfer(onBehalfOf, amount)
+    P->>P: Re-check health factor >= 1
+    P->>P: _recomputeRates(asset)
+    P-->>U: emit Borrow
+```
 
 **Repay** (`repay`)
 
@@ -240,6 +315,28 @@ Supply is permissionless: `onBehalfOf` may differ from `msg.sender` (gifting a p
 - The liquidator pays `debtCovered` of the debt asset, receives the borrower's
   scaled receipt collateral via `transferScaled`, borrower's scaled debt is burned,
   rewards for borrower and liquidator are settled, and rates recomputed.
+
+```mermaid
+flowchart TD
+    accTitle: Liquidation Calculation Flow
+    accDescr: Shows how the pool caps repayment at the close factor, computes collateral seizure with bonus, clamps to the borrower collateral balance, and keeps payment matched to seizure.
+
+    start["liquidateCall(collateralAsset, debtAsset, debtToCover, borrower)"] --> checks["Reject same asset / self / healthy HF<br/>Accrue collateral and debt reserves"]
+    checks --> maxClose["maxClose = 50% of borrower debt balance"]
+    maxClose --> requested{"debtToCover == max?"}
+    requested -->|yes| cover["debtCovered = maxClose"]
+    requested -->|no| cover2["debtCovered = debtToCover<br/>reject if > maxClose"]
+    cover --> seized["seized = debtCovered value × (1 + bonus)<br/>converted to collateral units"]
+    cover2 --> seized
+    seized --> cap{"seized > borrower collateral?"}
+    cap -->|no| settle["Burn scaled debt, settle rewards,<br/>move scaled collateral to liquidator,<br/>pull debtAsset from liquidator"]
+    cap -->|yes| capColl["seized = full collateral balance<br/>debtCovered = collateral value / (1 + bonus)"]
+    capColl --> clamp{"debtCovered > maxClose?"}
+    clamp -->|yes| clamp2["debtCovered = maxClose<br/>recompute seized for debtCovered"]
+    clamp -->|no| settle
+    clamp2 --> settle
+    settle --> rates["Recompute both rates<br/>emit LiquidationCall"]
+```
 
 ### 3.4 Rewards
 
@@ -362,6 +459,24 @@ index compounding noted in §2.2.
    `setPool(pool)`, list the reserve, and register WBTC/WETH with the distributor.
 7. Set emission rates, seed USDC/USDT via `SafeERC20.forceApprove` + `seedLiquidity`.
 8. If `OWNER_ADDRESS` is set, transfer ownership of all contracts there.
+
+```mermaid
+flowchart TD
+    accTitle: Deployment Wiring Order
+    accDescr: The deploy script validates the chain and environment, deploys core modules, wires one-time dependencies, lists reserves, seeds borrow liquidity, and optionally transfers ownership.
+
+    chain["Validate chainId<br/>31337 anvil or 11155111 Sepolia"] --> env{"Sepolia?"}
+    env -->|yes| req["Require real token, feed, and treasury env vars"]
+    env -->|no| mock["Deploy MockERC20, MockWETH, MockPriceFeed<br/>for missing env values"]
+    req --> oracle["OracleAdapter<br/>setFeed + setHeartbeat"]
+    mock --> oracle
+    oracle --> irm["InterestRateModel<br/>setParams per asset"]
+    irm --> dist["RewardDistributor(0, 0)<br/>SrentToken(distributor, treasury)<br/>setRewardToken"]
+    dist --> pool["StableRentPool(oracle, irm, distributor, weth)<br/>distributor.setPool(pool)"]
+    pool --> reserves["Per asset: ReceiptToken and DebtToken<br/>setPool(pool), addReserve, registerAsset"]
+    reserves --> seed["setEmissionRate<br/>seedLiquidity(USDC, USDT)"]
+    seed --> owner["If OWNER_ADDRESS set:<br/>transfer ownership of all contracts"]
+```
 
 Optional env: `SEED_USDC`, `SEED_USDT` (default `1_000_000e6`), `OWNER_ADDRESS`.
 
